@@ -268,9 +268,7 @@ fn every_editors_ribbon_buttons_take_clicks_next_to_a_presentation() {
     } else {
         "顺时针旋转视图 (Ctrl+Shift++)"
     };
-    let button = running
-        .widget(rotate_label)
-        .expect("PDF shows Rotate View");
+    let button = running.widget(rotate_label).expect("PDF shows Rotate View");
     running.click(button.center());
     let crate::editor::Editor::Pdf(pdf) = running.editor(id) else {
         panic!("PDF")

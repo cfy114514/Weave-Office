@@ -110,6 +110,7 @@ fn copies_wait_for_a_pause_and_an_edit_and_are_spaced_out() {
     let later = start + IDLE;
     assert_eq!(run.due(id, true, later, start), Ok(()));
     run.copy(id, DocumentKind::Text, "a", None, bytes(b"a"), later);
+    run.flush();
     // Not edited since: nothing to do, however long.
     assert_eq!(run.due(id, true, later + INTERVAL * 3, start), Err(None));
     // Edited: waits out the interval since the last copy.
@@ -121,6 +122,48 @@ fn copies_wait_for_a_pause_and_an_edit_and_are_spaced_out() {
     assert_eq!(run.due(id, true, later + INTERVAL, later), Ok(()));
     // Clean documents are never copied.
     assert_eq!(run.due(id, false, later + INTERVAL, later), Err(None));
+}
+
+#[test]
+fn slow_snapshots_keep_a_wakeup_and_do_not_queue_a_second_document() {
+    for (success, edited) in [(true, true), (true, false), (false, false)] {
+        let root = tempfile::tempdir().unwrap();
+        let id = tabs(1)[0];
+        let now = Instant::now();
+        let mut run = Recovery::open(root.path()).unwrap();
+        let (release, wait) = mpsc::channel();
+        run.copy(
+            id,
+            DocumentKind::Text,
+            "slow",
+            None,
+            Box::new(move || {
+                wait.recv().unwrap();
+                if success {
+                    Ok(b"slow".to_vec())
+                } else {
+                    Err("disk full".into())
+                }
+            }),
+            now,
+        );
+        if edited {
+            run.touch(id);
+        }
+        let later = now + 2 * INTERVAL;
+        let during = run.due(id, true, later, now);
+        release.send(()).unwrap();
+        run.flush();
+        assert_eq!(during, Err(Some(IDLE)));
+        assert_eq!(
+            run.due(id, true, later, now),
+            if edited || !success {
+                Ok(())
+            } else {
+                Err(None)
+            }
+        );
+    }
 }
 
 #[test]
@@ -138,17 +181,110 @@ fn an_unchanged_copy_is_not_written_again_and_failures_are_reported() {
         Box::new(|| Err("boom".into())),
         now,
     );
-    // flush() restarts the worker, which forgets what it wrote; check before it.
-    std::thread::sleep(Duration::from_millis(200));
+    run.flush();
     let manifest = run.dir().join(format!("{}.json", id.get()));
     let written = std::fs::metadata(&manifest).unwrap().modified().unwrap();
     run.copy(id, DocumentKind::Pdf, "a.pdf", None, bytes(b"same"), now);
-    std::thread::sleep(Duration::from_millis(200));
+    run.flush();
     assert_eq!(
         std::fs::metadata(&manifest).unwrap().modified().unwrap(),
         written
     );
     assert_eq!(run.take_errors(), ["a.pdf: boom"]);
+}
+
+#[test]
+fn a_failed_copy_is_retried_after_the_interval_without_more_input() {
+    let root = tempfile::tempdir().unwrap();
+    let id = tabs(1)[0];
+    let now = Instant::now();
+    let mut run = Recovery::open(root.path()).unwrap();
+    run.copy(
+        id,
+        DocumentKind::Text,
+        "draft",
+        None,
+        Box::new(|| Err("full".into())),
+        now,
+    );
+    run.flush();
+    assert_eq!(run.take_errors(), ["draft: full"]);
+    assert_eq!(run.due(id, true, now, now), Err(Some(INTERVAL)));
+    assert_eq!(run.due(id, true, now + INTERVAL, now), Ok(()));
+    run.copy(
+        id,
+        DocumentKind::Text,
+        "draft",
+        None,
+        bytes(b"retry"),
+        now + INTERVAL,
+    );
+    run.flush();
+    assert!(run.take_errors().is_empty());
+    assert_eq!(run.due(id, true, now + 2 * INTERVAL, now), Err(None));
+    run.crash();
+    let next = Recovery::open(root.path()).unwrap();
+    assert_eq!(std::fs::read(&next.found()[0].file).unwrap(), b"retry");
+}
+
+#[test]
+fn only_one_instance_can_claim_a_crashed_run_at_a_time() {
+    let root = tempfile::tempdir().unwrap();
+    let mut run = Recovery::open(root.path()).unwrap();
+    run.copy(
+        tabs(1)[0],
+        DocumentKind::Text,
+        "draft",
+        None,
+        bytes(b"draft"),
+        Instant::now(),
+    );
+    run.crash();
+    let claimant = Recovery::open(root.path()).unwrap();
+    assert_eq!(claimant.found().len(), 1);
+    let mut other = Recovery::open(root.path()).unwrap();
+    assert!(other.found().is_empty());
+    other.clear_found();
+    assert!(claimant.found()[0].file.is_file());
+    drop(claimant);
+    let next = Recovery::open(root.path()).unwrap();
+    assert_eq!(next.found().len(), 1);
+}
+
+#[test]
+fn unwinding_keeps_the_draft_and_a_broken_snapshot_does_not_kill_the_worker() {
+    let root = tempfile::tempdir().unwrap();
+    let ids = tabs(2);
+    let outcome = std::panic::catch_unwind(|| {
+        let mut run = Recovery::open(root.path()).unwrap();
+        let now = Instant::now();
+        run.copy(
+            ids[0],
+            DocumentKind::Text,
+            "broken",
+            None,
+            Box::new(|| panic!("codec")),
+            now,
+        );
+        run.copy(
+            ids[1],
+            DocumentKind::Text,
+            "draft",
+            None,
+            bytes(b"draft"),
+            now,
+        );
+        run.flush();
+        assert_eq!(run.take_errors().len(), 1);
+        panic!("application failure");
+    });
+    assert_eq!(
+        outcome.unwrap_err().downcast_ref::<&str>(),
+        Some(&"application failure")
+    );
+    let next = Recovery::open(root.path()).unwrap();
+    assert_eq!(next.found().len(), 1);
+    assert_eq!(std::fs::read(&next.found()[0].file).unwrap(), b"draft");
 }
 
 #[test]
@@ -166,4 +302,92 @@ fn a_folder_without_a_complete_copy_offers_nothing() {
     assert!(run.found().is_empty());
     run.clear_found();
     assert!(!dir.exists());
+}
+
+#[test]
+fn identical_bytes_with_a_new_origin_refresh_the_manifest() {
+    let root = tempfile::tempdir().unwrap();
+    let id = tabs(1)[0];
+    let mut run = Recovery::open(root.path()).unwrap();
+    for name in ["draft.txt", "published.txt"] {
+        run.copy(
+            id,
+            DocumentKind::PlainText,
+            name,
+            Some(Path::new(name)),
+            bytes(b"same"),
+            Instant::now(),
+        );
+    }
+    run.crash();
+    let next = Recovery::open(root.path()).unwrap();
+    assert_eq!(next.found().len(), 1);
+    assert_eq!(next.found()[0].manifest.title, "published.txt");
+    assert_eq!(
+        next.found()[0].manifest.origin.as_deref(),
+        Some(Path::new("published.txt"))
+    );
+}
+
+#[test]
+fn clearing_drafts_keeps_unrelated_folders_and_files() {
+    let root = tempfile::tempdir().unwrap();
+    let unrelated = root.path().join("run-other");
+    std::fs::create_dir(&unrelated).unwrap();
+    std::fs::write(unrelated.join("42.json"), b"unrelated").unwrap();
+    let mut run = Recovery::open(root.path()).unwrap();
+    run.copy(
+        tabs(1)[0],
+        DocumentKind::PlainText,
+        "test",
+        None,
+        bytes(b"test"),
+        Instant::now(),
+    );
+    let extra = run.dir().join("user.json");
+    std::fs::write(&extra, b"keep").unwrap();
+    run.crash();
+    let mut next = Recovery::open(root.path()).unwrap();
+    let draft = next.found()[0].file.clone();
+    next.clear_found();
+    assert!(!draft.exists());
+    assert_eq!(std::fs::read(extra).unwrap(), b"keep");
+    assert_eq!(
+        std::fs::read(unrelated.join("42.json")).unwrap(),
+        b"unrelated"
+    );
+    assert!(!unrelated.join(LOCK).exists());
+}
+
+#[cfg(unix)]
+#[test]
+fn recovery_never_follows_links_to_a_draft_manifest_lock_or_directory() {
+    use std::os::unix::fs::symlink;
+    let root = tempfile::tempdir().unwrap();
+    let outside = tempfile::tempdir().unwrap();
+    for (i, file) in ["1.txt", "1.json", LOCK, ""].iter().enumerate() {
+        let mut run = Recovery::open(root.path()).unwrap();
+        run.copy(
+            tabs(1)[0],
+            DocumentKind::PlainText,
+            "test",
+            None,
+            bytes(b"draft"),
+            Instant::now(),
+        );
+        let original = if file.is_empty() {
+            run.dir().to_owned()
+        } else {
+            run.dir().join(file)
+        };
+        run.crash();
+        let moved = outside.path().join(i.to_string());
+        std::fs::rename(&original, &moved).unwrap();
+        symlink(&moved, &original).unwrap();
+        let mut next = Recovery::open(root.path()).unwrap();
+        assert!(next.found().is_empty(), "{file}");
+        next.clear_found();
+        assert!(moved.exists());
+        assert!(original.is_symlink());
+    }
 }

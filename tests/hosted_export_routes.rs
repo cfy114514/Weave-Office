@@ -96,22 +96,36 @@ fn deck_explicit_export_paths_stay_in_the_host_queue() {
         );
     }
 
-    let ambiguous = json!({});
+    // Explicit export options must go through exactly the same destination
+    // checks even if they came in via the dialog command.
+    let path = directory.path().join("dialog.pdf");
     assert_eq!(
-        editor
-            .command("app.exportDialog", ambiguous.clone())
-            .expect("defer export dialog")["hosted"],
-        true
+        queued_command(
+            editor,
+            "app.exportDialog",
+            json!({"path": path, "format": "pdf"}),
+            &path
+        ),
+        HostRequest::ExportPdf { path: Some(path) },
     );
+    let path = directory.path().join("ambiguous.pdf");
+    let ambiguous = json!({"path": path});
     assert_eq!(
-        editor.host_commands(),
-        vec![("app.exportDialog".into(), ambiguous.clone())]
-    );
-    assert_eq!(
-        classify("app.exportDialog", &ambiguous),
+        queued_command(editor, "app.exportDialog", ambiguous.clone(), &path),
         HostRequest::Unsupported {
             id: "app.exportDialog".into(),
-            params: ambiguous,
+            params: ambiguous
         }
     );
+
+    // With no options DeckCraft owns the format chooser. Nothing should be
+    // queued or written until the user actually selects an export format.
+    assert!(!editor.blocks_host_navigation());
+    editor.command("app.exportDialog", json!({})).unwrap();
+    assert!(editor.blocks_host_navigation());
+    assert!(
+        matches!(editor, Editor::Slides(app) if app.dialog.as_ref().is_some_and(|d| d.id == "export"))
+    );
+    assert!(editor.host_commands().is_empty());
+    assert_eq!(directory.path().read_dir().unwrap().count(), 0);
 }

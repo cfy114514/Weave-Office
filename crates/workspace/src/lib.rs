@@ -101,6 +101,14 @@ impl Tab {
     pub fn is_dirty(&self) -> bool {
         self.revision != self.saved_revision
     }
+
+    fn sync_dirty(&mut self, dirty: bool) {
+        if dirty && !self.is_dirty() {
+            self.revision = self.revision.saturating_add(1);
+        } else if !dirty {
+            self.saved_revision = self.revision;
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -129,11 +137,15 @@ impl Workspace {
     /// The editor owns dirty state; this is the workspace's display projection.
     pub fn sync_dirty(&mut self, id: TabId, dirty: bool) {
         if let Some(tab) = self.tabs.iter_mut().find(|tab| tab.id == id) {
-            if dirty && !tab.is_dirty() {
-                tab.revision = tab.revision.saturating_add(1);
-            } else if !dirty {
-                tab.saved_revision = tab.revision;
-            }
+            tab.sync_dirty(dirty);
+        }
+    }
+
+    /// Refresh the entire tab bar in one pass. Look up editors by stable ID,
+    /// so reordering tabs cannot apply an edit to a different document.
+    pub fn sync_all_dirty(&mut self, mut dirty: impl FnMut(TabId) -> bool) {
+        for tab in &mut self.tabs {
+            tab.sync_dirty(dirty(tab.id));
         }
     }
     pub fn reorder(&mut self, id: TabId, before: TabId) -> bool {
@@ -239,6 +251,25 @@ impl Workspace {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn bulk_dirty_projection_tracks_ids_and_preserves_revision_semantics() {
+        let mut w = Workspace::default();
+        let a = w.add(DocumentKind::Text, "A", None).unwrap();
+        let b = w.add(DocumentKind::Pdf, "B", None).unwrap();
+        let old = w.save_revision(a).unwrap();
+        w.reorder(b, a);
+        w.sync_all_dirty(|id| id == a);
+        assert!(!w.tabs()[0].is_dirty());
+        assert!(w.tabs()[1].is_dirty());
+        assert!(!w.saved(a, old));
+        let current = w.save_revision(a).unwrap();
+        w.sync_all_dirty(|id| id == a);
+        assert_eq!(w.save_revision(a), Some(current));
+        w.sync_all_dirty(|id| id == b);
+        assert!(w.tabs()[0].is_dirty());
+        assert!(!w.tabs()[1].is_dirty());
+    }
+
     #[test]
     fn closing_dirty_tab_requires_explicit_discard() {
         let mut w = Workspace::default();

@@ -18,6 +18,73 @@ const KINDS: [DocumentKind; 7] = [
     DocumentKind::RichText,
 ];
 
+#[test]
+fn read_only_output_is_preserved_across_every_editor_and_exporter() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut host = Host::default();
+    for kind in KINDS {
+        let path = dir.path().join(format!("target.{}", extension(kind)));
+        fs::write(&path, b"original").unwrap();
+        let permissions = path.metadata().unwrap().permissions();
+        let mut readonly = permissions.clone();
+        readonly.set_readonly(true);
+        fs::set_permissions(&path, readonly).unwrap();
+        let id = host.new_document(kind).unwrap();
+        assert!(host.save_as(id, &path).is_err(), "{kind:?}");
+        assert!(host.path(id).is_none());
+        assert!(host.export_writer()(&path, b"overwrite").is_err());
+        assert!(
+            host.office_export_writer()(&[(path.clone(), b"overwrite".to_vec())], true).is_err()
+        );
+        assert_eq!(fs::read(&path).unwrap(), b"original");
+        fs::set_permissions(&path, permissions).unwrap();
+    }
+    let dir_as_doc = dir.path().join("folder.txt");
+    fs::create_dir(&dir_as_doc).unwrap();
+    assert!(host.open(&dir_as_doc).is_err());
+}
+
+#[cfg(unix)]
+#[test]
+fn exports_and_saves_respect_link_targets_even_after_retargeting() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let dir = tempfile::tempdir().unwrap();
+    let mut host = Host::default();
+    let pdf = host.new_document(DocumentKind::Pdf).unwrap();
+    let link = dir.path().join("alias.pdf");
+    let target = dir.path().join("other.txt");
+    symlink(&target, &link).unwrap();
+    assert!(host.save_as(pdf, &link).is_err());
+    assert!(host.export_writer()(&link, b"dangling").is_err());
+    assert!(host.office_export_writer()(&[(link.clone(), vec![1])], true).is_err());
+    assert!(link.is_symlink());
+    fs::write(&target, b"keep").unwrap();
+    assert!(host.save_as(pdf, &link).is_err());
+    assert!(host.export_pdf_as(pdf, &link).is_err());
+    assert_eq!(fs::read(&target).unwrap(), b"keep");
+
+    let source = dir.path().join("open.txt");
+    fs::write(&source, "first").unwrap();
+    let id = host.open(&source).unwrap();
+    let writer = host.export_writer();
+    let office = host.office_export_writer();
+    fs::rename(&source, dir.path().join("moved.txt")).unwrap();
+    symlink(&target, &source).unwrap();
+    let other = host.new_document(DocumentKind::PlainText).unwrap();
+    assert!(host.save_as(other, &target).is_err());
+    assert!(writer(&target, b"overwrite").is_err());
+    assert!(office(&[(target.clone(), b"overwrite".to_vec())], true).is_err());
+    assert_eq!(fs::read(&target).unwrap(), b"keep");
+    assert_eq!(host.close(id, false), CloseResult::Closed);
+    fs::set_permissions(&target, fs::Permissions::from_mode(0o640)).unwrap();
+    office(&[(target.clone(), b"allowed".to_vec())], true).unwrap();
+    assert_eq!(fs::read(&target).unwrap(), b"allowed");
+    assert_eq!(
+        target.metadata().unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+}
+
 fn command(host: &mut Host, id: TabId, command: &str, params: Value) -> Value {
     host.documents
         .get_mut(&id)

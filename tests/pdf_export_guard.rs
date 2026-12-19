@@ -46,7 +46,10 @@ fn rejected_separate_extraction_preserves_every_source_page_and_destination() {
     app.extract_draft.separate = true;
     app.extract_draft.delete = true;
     app.extract_selection();
-    assert_eq!(called.lock().unwrap().as_slice(), [protected.clone()]);
+    assert_eq!(
+        called.lock().unwrap().as_slice(),
+        std::slice::from_ref(&protected)
+    );
     assert_eq!(
         std::fs::read(&protected).unwrap(),
         b"existing open document"

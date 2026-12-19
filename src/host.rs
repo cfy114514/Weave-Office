@@ -19,6 +19,13 @@ pub struct Document {
     /// Reopened from a recovery copy and not saved since: unsaved whatever the editor says.
     pub recovered: bool,
 }
+
+impl Document {
+    fn dirty(&self) -> bool {
+        self.recovered || self.editor.dirty()
+    }
+}
+
 #[derive(Default)]
 pub struct Host {
     pub workspace: Workspace,
@@ -38,6 +45,9 @@ impl Host {
 
     pub fn receive_sheet_transfers(&mut self) -> Vec<String> {
         let requests = self.clipboard.take_sheet_transfers();
+        if requests.is_empty() {
+            return Vec::new();
+        }
         let mut errors = Vec::new();
         for request in requests {
             // Escape or a newer copy cancels a move that has not committed yet.
@@ -53,8 +63,7 @@ impl Host {
         errors
     }
     pub(crate) fn has_sheet_transfers(&self) -> bool {
-        self.documents.values().any(|document| matches!(&document.editor,
-            Editor::Sheet(app) if app.session.active().is_some_and(|doc| self.clipboard.has_sheet_transfer(doc.uid))))
+        self.clipboard.has_pending_transfers()
     }
 
     fn settle_sheet_transfers(&mut self) -> Result<(), String> {
@@ -96,7 +105,7 @@ impl Host {
         Arc::new(move |path, bytes| {
             let protected = paths.read().unwrap_or_else(PoisonError::into_inner);
             let path = canonical_destination(path)?;
-            if protected.contains(&path) {
+            if protected.contains(&path) || protected.iter().any(|open| resolves_to(open, &path)) {
                 return Err("写入目标已在标签中打开，请选择其他文件名".into());
             }
             atomic_export(&path, bytes)?;
@@ -126,14 +135,22 @@ impl Host {
     /// Install generated PDFs as independent, unsaved workspace files before acknowledging
     /// the originating editor. Destructive extraction cannot run before this succeeds.
     pub fn receive_generated_pdfs(&mut self) -> Vec<String> {
-        let origins: Vec<_> = self.workspace.tabs().iter().map(|tab| tab.id).collect();
+        let origins: Vec<_> = self
+            .workspace
+            .tabs()
+            .iter()
+            .filter(|tab| tab.kind == DocumentKind::Pdf)
+            .map(|tab| tab.id)
+            .collect();
         let mut errors = Vec::new();
+        let mut received = false;
         for origin in origins {
             let requests = match self.documents.get_mut(&origin).map(|doc| &mut doc.editor) {
                 Some(Editor::Pdf(app)) => app.take_host_documents(),
                 _ => continue,
             };
             for request in requests {
+                received = true;
                 let result = self.open_generated_pdf(
                     &request.name,
                     request.bytes,
@@ -142,14 +159,15 @@ impl Host {
                 let result = result.map(|_| ());
                 if let Some(Editor::Pdf(app)) =
                     self.documents.get_mut(&origin).map(|doc| &mut doc.editor)
+                    && let Err(error) = app.hosted_document_result(request.id, result)
                 {
-                    if let Err(error) = app.hosted_document_result(request.id, result) {
-                        errors.push(error);
-                    }
+                    errors.push(error);
                 }
             }
         }
-        self.sync_dirty();
+        if received {
+            self.sync_dirty();
+        }
         errors
     }
 
@@ -190,16 +208,13 @@ impl Host {
     /// is protected, including the active PDF itself, whose Save operation has different semantics.
     pub fn export_pdf_as(&mut self, id: TabId, path: &Path) -> Result<(), String> {
         self.settle_sheet_transfers()?;
-        if !path
-            .extension()
-            .and_then(|s| s.to_str())
-            .is_some_and(|s| s.eq_ignore_ascii_case("pdf"))
-        {
+        let destination = canonical_destination(path)?;
+        if !DocumentKind::Pdf.can_save_to(path) || !DocumentKind::Pdf.can_save_to(&destination) {
             return Err("请使用 .pdf 格式导出".into());
         }
         let editor = &mut self.documents.get_mut(&id).ok_or("标签不存在")?.editor;
         let bytes = crate::output::pdf_bytes(editor, crate::output::PdfPurpose::Export)?;
-        self.export_writer()(path, &bytes)?;
+        self.export_writer()(&destination, &bytes)?;
         self.sync_dirty();
         Ok(())
     }
@@ -280,6 +295,9 @@ impl Host {
         let path = path
             .canonicalize()
             .map_err(|e| format!("无法打开 {}：{e}", path.display()))?;
+        if !path.is_file() {
+            return Err(format!("无法打开 {}：不是普通文件", path.display()));
+        }
         if let Some(id) = self
             .workspace
             .tabs()
@@ -324,15 +342,11 @@ impl Host {
         Ok(id)
     }
     pub fn dirty(&self, id: TabId) -> bool {
-        self.documents
-            .get(&id)
-            .is_some_and(|d| d.recovered || d.editor.dirty())
+        self.documents.get(&id).is_some_and(Document::dirty)
     }
     pub fn sync_dirty(&mut self) {
-        for (&id, doc) in &self.documents {
-            self.workspace
-                .sync_dirty(id, doc.recovered || doc.editor.dirty());
-        }
+        self.workspace
+            .sync_all_dirty(|id| self.documents.get(&id).is_some_and(Document::dirty));
     }
     /// The folder to suggest when saving `id` for the first time.
     pub fn origin(&self, id: TabId) -> Option<&Path> {
@@ -374,32 +388,32 @@ impl Host {
         self.settle_sheet_transfers()?;
         let registry = self.output_paths.clone();
         let mut protected = registry.write().unwrap_or_else(PoisonError::into_inner);
-        let kind = self.workspace.tab(id).ok_or("标签不存在")?.kind;
-        if !kind.can_save_to(path) {
+        let tab = self.workspace.tab(id).ok_or("标签不存在")?;
+        let kind = tab.kind;
+        let destination = canonical_destination(path)?;
+        if !kind.can_save_to(path) || !kind.can_save_to(&destination) {
             return Err(format!("请使用 .{} 格式保存", extension(kind)));
         }
-        let path = canonical_destination(path)?;
-        if self
-            .workspace
-            .tabs()
-            .iter()
-            .any(|t| t.id != id && t.path.as_ref() == Some(&path))
-        {
+        let path = destination;
+        if self.workspace.tabs().iter().any(|t| {
+            t.id != id
+                && t.path
+                    .as_deref()
+                    .is_some_and(|open| resolves_to(open, &path))
+        }) {
             return Err("该文件已在其他标签中打开".into());
         }
         let document = self.documents.get_mut(&id).ok_or("标签不存在")?;
         document.editor.save(&path)?;
         document.recovered = false;
-        if self.dirty(id) {
+        if document.dirty() {
             return Err("仍有未提交的修改，请检查编辑区后重试".into());
         }
+        if let Some(old) = &tab.path {
+            protected.remove(old);
+        }
+        protected.insert(path.clone());
         self.workspace.set_path(id, path);
-        *protected = self
-            .workspace
-            .tabs()
-            .iter()
-            .filter_map(|tab| tab.path.clone())
-            .collect();
         drop(protected);
         self.sync_dirty();
         Ok(())
@@ -419,14 +433,11 @@ impl Host {
         self.documents[&id].file_services.cancel_all();
         let registry = self.output_paths.clone();
         let mut protected = registry.write().unwrap_or_else(PoisonError::into_inner);
+        if let Some(path) = self.path(id) {
+            protected.remove(path);
+        }
         self.workspace.close(id, true);
         self.documents.remove(&id);
-        *protected = self
-            .workspace
-            .tabs()
-            .iter()
-            .filter_map(|tab| tab.path.clone())
-            .collect();
         CloseResult::Closed
     }
 }
@@ -463,9 +474,6 @@ fn export_office_files(
         if protected.contains(&path) || live_protected.contains(&path) {
             return Err("写入目标已在标签中打开，请选择其他文件名".into());
         }
-        if path.is_dir() {
-            return Err(format!("导出目标是文件夹：{}", path.display()));
-        }
         if !destinations.insert(path.clone()) {
             return Err("多个导出文件指向同一目标".into());
         }
@@ -478,6 +486,14 @@ fn export_office_files(
             .map_err(|error| format!("无法准备 {}：{error}", path.display()))?;
         temporary
             .write_all(bytes)
+            .and_then(|_| {
+                if overwrite && path.try_exists()? {
+                    temporary
+                        .as_file()
+                        .set_permissions(path.metadata()?.permissions())?;
+                }
+                Ok(())
+            })
             .and_then(|_| temporary.as_file().sync_all())
             .map_err(|error| format!("无法暂存 {}：{error}", path.display()))?;
         staged.push((path, temporary));
@@ -517,19 +533,40 @@ fn looks_like_text_file(path: &Path) -> bool {
     std::fs::File::open(path)
         .and_then(|file| file.take(8192).read_to_end(&mut head))
         .is_ok()
-        && path.is_file()
         && weave_text_editor::file::looks_like_text(&head)
 }
+
+/// A path registered when a tab opened can since have been replaced with
+/// a link. Protect both the original path and its current destination.
+fn resolves_to(open: &Path, target: &Path) -> bool {
+    open == target || open.canonicalize().is_ok_and(|current| current == target)
+}
+
 fn canonical_destination(path: &Path) -> Result<PathBuf, String> {
-    if path.exists() {
-        return path.canonicalize().map_err(|e| e.to_string());
+    match path.symlink_metadata() {
+        Ok(_) => {
+            let destination = path
+                .canonicalize()
+                .map_err(|e| format!("无法解析 {}：{e}", path.display()))?;
+            let meta = destination.metadata().map_err(|e| e.to_string())?;
+            if !meta.is_file() || meta.permissions().readonly() {
+                return Err(format!(
+                    "无法写入 {}：文件只读或不是普通文件",
+                    path.display()
+                ));
+            }
+            return Ok(destination);
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("无法检查 {}：{error}", path.display())),
     }
     let parent = path
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
         .unwrap_or(Path::new("."));
-    Ok(parent
-        .canonicalize()
-        .map_err(|e| e.to_string())?
-        .join(path.file_name().ok_or("缺少文件名")?))
+    let parent = parent.canonicalize().map_err(|e| e.to_string())?;
+    if !parent.is_dir() {
+        return Err(format!("不是文件夹：{}", parent.display()));
+    }
+    Ok(parent.join(path.file_name().ok_or("缺少文件名")?))
 }

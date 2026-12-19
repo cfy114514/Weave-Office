@@ -68,11 +68,10 @@ fn pptx_and_outline_export_snapshots_preserve_source_path_dirty_and_history() {
         .len();
     finish(&host, id, pptx, &copy);
     finish(&host, id, txt, &outline);
-    assert_eq!(
+    assert!(
         fs::read_to_string(outline)
             .unwrap()
-            .contains("Export snapshot"),
-        true
+            .contains("Export snapshot")
     );
     assert!(host.dirty(id));
     assert_eq!(

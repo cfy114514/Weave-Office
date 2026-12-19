@@ -9,7 +9,9 @@ fn main() -> eframe::Result {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     // `weave-office <verb> …` (create, view, run, batch …) is the command line: no window.
     let console_output = weave_cli::is_cli(&args)
-        || args.iter().any(|s| s == "--help" || s == "-h" || s == "--version");
+        || args
+            .iter()
+            .any(|s| s == "--help" || s == "-h" || s == "--version");
     if console_output {
         attach_parent_console();
     }
@@ -57,7 +59,9 @@ fn main() -> eframe::Result {
     let viewport = viewport.with_decorations(false);
     // Title bar, taskbar and Alt-Tab icon on Windows and Linux; the macOS bundle has its .icns.
     #[cfg(not(target_os = "macos"))]
-    let viewport = match eframe::icon_data::from_png_bytes(include_bytes!("../assets/app-icon/weave-office-256.png")) {
+    let viewport = match eframe::icon_data::from_png_bytes(include_bytes!(
+        "../assets/app-icon/weave-office-256.png"
+    )) {
         Ok(icon) => viewport.with_icon(icon),
         Err(_) => viewport,
     };

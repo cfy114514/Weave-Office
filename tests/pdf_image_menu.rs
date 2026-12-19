@@ -13,7 +13,7 @@ fn source_pdf() -> Vec<u8> {
     }
     let first = b"q 80 0 0 40 100 100 cm /Im0 Do Q\nBT /F1 16 Tf 20 235 Td (Weave source invoice 123.45) Tj ET\n";
     let second = b"BT /F1 16 Tf 20 235 Td (Second page) Tj ET\n";
-    let objects = vec![
+    let objects = [
         b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
         b"<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".to_vec(),
         b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 300] /Resources << /Font << /F1 5 0 R >> /XObject << /Im0 8 0 R >> >> /Contents 6 0 R >>".to_vec(),

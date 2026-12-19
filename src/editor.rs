@@ -433,15 +433,8 @@ impl Editor {
                     .map_err(|error| error.to_string())?;
                 Box::new(move || Ok(std::sync::Arc::unwrap_or_clone(bytes)))
             }
-            // The copy keeps the file's own encoding and line endings.
-            Self::TextFile(app) => {
-                let bytes = app.bytes()?;
-                Box::new(move || Ok(bytes))
-            }
-            Self::Rich(app) => {
-                let bytes = app.bytes()?;
-                Box::new(move || Ok(bytes))
-            }
+            Self::TextFile(app) => app.recovery_snapshot(),
+            Self::Rich(app) => app.recovery_snapshot(),
         })
     }
     /// Reopen a recovery copy as an unsaved document that belongs to `origin` (its file before

@@ -105,6 +105,9 @@ pub fn tr(text: &str) -> &str {
         "恢复" => "Recover",
         "不恢复" => "Don’t Recover",
         "无法恢复 {title}：{error}" => "Could not recover {title}: {error}",
+        "已打开 {title}，但无法转存恢复副本。原副本已保留。{error}" => {
+            "Opened {title} but could not transfer the recovery copy. The original was kept. {error}"
+        }
         "不保存" => "Don’t Save",
         "取消" => "Cancel",
         "文字文档" => "Document",

@@ -42,7 +42,7 @@ enum Identity {
 enum Payload {
     Word(wordcraft_doc::edit::Fragment),
     Sheet(gridcraft_engine::Clipboard),
-    Slides(deckcraft_engine::Clipboard),
+    Slides(Box<deckcraft_engine::Clipboard>),
 }
 
 impl Clipboard {
@@ -182,6 +182,10 @@ impl Clipboard {
         })
     }
 
+    pub(crate) fn has_pending_transfers(&self) -> bool {
+        !self.0.borrow().sheet_transfers.is_empty()
+    }
+
     pub(crate) fn has_sheet_transfer(&self, uid: u64) -> bool {
         self.0
             .borrow()
@@ -239,13 +243,19 @@ impl Clipboard {
         html: &str,
         text: &str,
     ) -> bool {
-        self.write_payload(owner, Payload::Slides(content.clone()), html, text, "")
+        self.write_payload(
+            owner,
+            Payload::Slides(Box::new(content.clone())),
+            html,
+            text,
+            "",
+        )
     }
 
     pub fn slides(&self) -> Option<deckcraft_engine::Clipboard> {
         let mut state = self.0.borrow_mut();
         match &state.current()?.payload {
-            Payload::Slides(content) => Some(content.clone()),
+            Payload::Slides(content) => Some(content.as_ref().clone()),
             _ => None,
         }
     }
@@ -253,9 +263,9 @@ impl Clipboard {
     pub fn update_slides(&self, content: &deckcraft_engine::Clipboard) {
         let mut state = self.0.borrow_mut();
         if let Some(copy) = state.current()
-            && matches!(copy.payload, Payload::Slides(_))
+            && let Payload::Slides(current) = &mut copy.payload
         {
-            copy.payload = Payload::Slides(content.clone());
+            current.as_mut().clone_from(content);
         }
     }
 

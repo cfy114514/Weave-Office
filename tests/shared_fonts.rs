@@ -83,11 +83,17 @@ fn the_editors_read_the_installed_fonts_through_one_shared_scan() {
     assert_eq!(wordcraft_fonts::system_font_dirs(), dirs);
     assert_eq!(deckcraft_fonts::system_font_dirs(), dirs);
     let catalog = weave_system_fonts::catalog();
-    assert!(std::sync::Arc::ptr_eq(&catalog, &weave_system_fonts::catalog()));
+    assert!(std::sync::Arc::ptr_eq(
+        &catalog,
+        &weave_system_fonts::catalog()
+    ));
     // Spreadsheet's catalog is built from the same scan: every face it lists is one it found.
     for face in gridcraft_ui_egui::fonts::catalog() {
         assert!(
-            catalog.faces.iter().any(|f| f.path == face.path && f.index == face.index),
+            catalog
+                .faces
+                .iter()
+                .any(|f| f.path == face.path && f.index == face.index),
             "{} #{} is not in the shared scan",
             face.path.display(),
             face.index

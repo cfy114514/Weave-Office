@@ -16,7 +16,10 @@ fn main() {
     res.set_icon("assets/app-icon/weave-office.ico")
         .set("ProductName", "Weave Office")
         .set("FileDescription", "Weave Office")
-        .set("LegalCopyright", "Copyright (c) Weave Office contributors. MIT License.")
+        .set(
+            "LegalCopyright",
+            "Copyright (c) Weave Office contributors. MIT License.",
+        )
         .set("OriginalFilename", "weave-office.exe")
         .set("InternalName", "weave-office");
     if let Err(e) = res.compile() {

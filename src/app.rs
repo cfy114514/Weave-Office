@@ -61,6 +61,21 @@ struct Settings {
     theme: String,
     language: UiLanguage,
 }
+impl Settings {
+    fn save(&self, path: &Path) -> std::io::Result<()> {
+        use std::io::Write;
+        let parent = path
+            .parent()
+            .ok_or_else(|| std::io::Error::other("missing settings folder"))?;
+        std::fs::create_dir_all(parent)?;
+        let mut file = tempfile::NamedTempFile::new_in(parent)?;
+        file.write_all(&serde_json::to_vec_pretty(self)?)?;
+        file.as_file().sync_all()?;
+        file.persist(path)?;
+        Ok(())
+    }
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Self {
@@ -189,8 +204,8 @@ impl WeaveApp {
             Err(error) => eprintln!("automatic recovery is off: {error}"),
         }
     }
-    /// Reopen every copy a crashed run left as an unsaved document, then delete that run's
-    /// folder once this run holds its own copies of them.
+    /// Reopen each draft and take over the existing bytes. A failed handoff
+    /// leaves the original pair for the next launch, even on a second crash.
     pub fn restore_recovered(&mut self) {
         let Some(recovery) = self.recovery.as_mut() else {
             return;
@@ -207,14 +222,11 @@ impl WeaveApp {
                 found.manifest.origin.as_deref(),
             ) {
                 Ok(id) => {
-                    if let Ok(snapshot) = self.host.documents[&id].editor.snapshot() {
-                        recovery.copy(
-                            id,
-                            kind,
-                            &found.manifest.title,
-                            found.manifest.origin.as_deref(),
-                            snapshot,
-                            std::time::Instant::now(),
+                    if let Err(error) = recovery.adopt(id, &found) {
+                        errors.push(
+                            tr("已打开 {title}，但无法转存恢复副本。原副本已保留。{error}")
+                                .replace("{title}", &found.manifest.title)
+                                .replace("{error}", &error.to_string()),
                         );
                     }
                 }
@@ -225,7 +237,6 @@ impl WeaveApp {
                 ),
             }
         }
-        recovery.flush();
         if errors.is_empty() {
             recovery.clear_found();
         } else {
@@ -239,27 +250,24 @@ impl WeaveApp {
             return;
         };
         let now = std::time::Instant::now();
-        let ids: Vec<TabId> = self
-            .host
-            .workspace
-            .tabs()
-            .iter()
-            .map(|tab| tab.id)
-            .collect();
-        recovery.retain(&ids);
+        recovery.retain_open(|id| self.host.documents.contains_key(&id));
         let mut wake: Option<std::time::Duration> = None;
-        for id in ids {
+        for tab in self.host.workspace.tabs() {
+            let id = tab.id;
             match recovery.due(id, self.host.dirty(id), now, self.last_input) {
                 Ok(()) => {
-                    let (Some(tab), Some(document)) =
-                        (self.host.workspace.tab(id), self.host.documents.get(&id))
-                    else {
+                    let Some(document) = self.host.documents.get(&id) else {
                         continue;
                     };
-                    if let Ok(snapshot) = document.editor.snapshot() {
-                        let origin = tab.path.as_deref().or(document.origin.as_deref());
-                        recovery.copy(id, tab.kind, &tab.title, origin, snapshot, now);
-                    }
+                    let snapshot = document
+                        .editor
+                        .snapshot()
+                        .unwrap_or_else(|error| Box::new(move || Err(error)));
+                    let origin = tab.path.as_deref().or(document.origin.as_deref());
+                    recovery.copy(id, tab.kind, &tab.title, origin, snapshot, now);
+                    // Give failed writes a chance to retry even if the user stays idle.
+                    let retry = crate::recovery::INTERVAL;
+                    wake = Some(wake.map_or(retry, |w| w.min(retry)));
                 }
                 Err(Some(wait)) => wake = Some(wake.map_or(wait, |w| w.min(wait))),
                 Err(None) => {}
@@ -300,17 +308,17 @@ impl WeaveApp {
         }
         // A change the leaving editor applied this pass is still its own.
         self.capture_fonts(ctx);
-        if let Some(old) = self.mounted {
-            if let Some(doc) = self.host.documents.get_mut(&old) {
-                if let Err(error) = doc.editor.deactivate(ctx) {
-                    self.host.workspace.activate(old);
-                    self.close_plan = None;
-                    self.close_prompt = None;
-                    return Err(error);
-                }
-                // A font change it queued stays in its Memory and lands when it is back.
-                doc.memory = ctx.memory(|m| m.clone());
+        if let Some(old) = self.mounted
+            && let Some(doc) = self.host.documents.get_mut(&old)
+        {
+            if let Err(error) = doc.editor.deactivate(ctx) {
+                self.host.workspace.activate(old);
+                self.close_plan = None;
+                self.close_prompt = None;
+                return Err(error);
             }
+            // A font change it queued stays in its Memory and lands when it is back.
+            doc.memory = ctx.memory(|m| m.clone());
         }
         let options = ctx.options(|options| options.clone());
         if let Some(id) = next {
@@ -2060,20 +2068,19 @@ impl WeaveApp {
                 }
             }
         }
-        if let Some(dialog) = &mut self.print_dialog {
-            if dialog.show(ctx, &mut self.host) {
-                self.print_dialog = None;
-            }
+        if let Some(dialog) = &mut self.print_dialog
+            && dialog.show(ctx, &mut self.host)
+        {
+            self.print_dialog = None;
         }
-        if self.new_picker {
-            if let Some(anchor) = self.new_anchor {
-                if let Some(choice) = crate::new_document::show(ctx, anchor, &mut self.new_picker) {
-                    self.actions.push_back(match choice.extension {
-                        Some(extension) => Action::NewText(extension),
-                        None => Action::New(choice.kind),
-                    });
-                }
-            }
+        if self.new_picker
+            && let Some(anchor) = self.new_anchor
+            && let Some(choice) = crate::new_document::show(ctx, anchor, &mut self.new_picker)
+        {
+            self.actions.push_back(match choice.extension {
+                Some(extension) => Action::NewText(extension),
+                None => Action::New(choice.kind),
+            });
         }
         if self.preferences {
             let mut open = self.preferences;
@@ -2322,10 +2329,8 @@ impl eframe::App for WeaveApp {
         self.sync_interface_language();
         self.sync_single_pane();
         // Restore the next document's focus and IME memory before egui consumes its events.
-        if self.mounted != self.host.workspace.active() {
-            if let Err(error) = self.mount_active(ctx) {
-                self.error = Some(error);
-            }
+        if let Err(error) = self.mount_active(ctx) {
+            self.error = Some(error);
         }
         if cfg!(target_os = "macos") {
             normalize_control_click(&mut raw.events, &mut self.control_click);
@@ -2345,10 +2350,11 @@ impl eframe::App for WeaveApp {
                 recovery.touch(id);
             }
         }
-        if !self.host_dialog_open() && self.live_editor() {
-            if let Some(doc) = self.host.active_mut() {
-                doc.editor.raw_input(ctx, raw);
-            }
+        if !self.host_dialog_open()
+            && self.live_editor()
+            && let Some(doc) = self.host.active_mut()
+        {
+            doc.editor.raw_input(ctx, raw);
         }
     }
     fn logic(&mut self, ctx: &egui::Context, _: &mut eframe::Frame) {
@@ -2379,10 +2385,11 @@ impl eframe::App for WeaveApp {
             self.request_quit(ctx);
         }
         self.shortcuts(ctx);
-        if !self.host_dialog_open() && self.live_editor() {
-            if let Some(doc) = self.host.active_mut() {
-                doc.editor.logic(ctx);
-            }
+        if !self.host_dialog_open()
+            && self.live_editor()
+            && let Some(doc) = self.host.active_mut()
+        {
+            doc.editor.logic(ctx);
         }
         self.receive_sheet_transfers();
         self.apply_weave_style(ctx);
@@ -2486,19 +2493,8 @@ impl eframe::App for WeaveApp {
         }
     }
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        if let Some(parent) = settings_path().parent() {
-            let _ = std::fs::create_dir_all(parent);
-        }
-        if let Ok(data) = serde_json::to_vec_pretty(&self.settings) {
-            let path = settings_path();
-            if let Some(parent) = path.parent() {
-                if let Ok(mut file) = tempfile::NamedTempFile::new_in(parent) {
-                    use std::io::Write;
-                    if file.write_all(&data).is_ok() {
-                        let _ = file.persist(path);
-                    }
-                }
-            }
+        if let Err(error) = self.settings.save(&settings_path()) {
+            eprintln!("cannot save settings: {error}");
         }
     }
 }
@@ -3509,9 +3505,14 @@ mod tests {
             language: UiLanguage::En,
             ..Settings::default()
         };
-        let restored: Settings =
-            serde_json::from_slice(&serde_json::to_vec(&saved).unwrap()).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config/settings.json");
+        legacy.save(&path).unwrap();
+        saved.save(&path).unwrap();
+        let restored: Settings = serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();
         assert_eq!(restored.language, UiLanguage::En);
+        assert!(saved.save(&path.join("invalid.json")).is_err());
+        assert_eq!(path.parent().unwrap().read_dir().unwrap().count(), 1);
     }
 
     #[test]
@@ -3962,6 +3963,48 @@ mod tests {
         assert!(!left.iter().any(|name| name.ends_with(".docx")), "{left:?}");
         drop(next);
         assert!(!dir.exists());
+    }
+
+    #[test]
+    fn recovery_keeps_the_previous_draft_if_this_run_cannot_store_it() {
+        let root = tempfile::tempdir().unwrap();
+        let mut first = test_app(Host::default());
+        let tab = first.host.new_document(DocumentKind::PlainText).unwrap();
+        first.enable_recovery_in(root.path());
+        let mut recovery = first.recovery.take().unwrap();
+        recovery.copy(
+            tab,
+            DocumentKind::PlainText,
+            "draft.txt",
+            None,
+            Box::new(|| Ok(b"only surviving copy".to_vec())),
+            std::time::Instant::now(),
+        );
+        recovery.crash();
+        let mut app = test_app(Host::default());
+        app.enable_recovery_in(root.path());
+        let run = app.recovery.as_ref().unwrap();
+        let old = run.found()[0].file.clone();
+        // Block publication of the new manifest after the document itself was copied.
+        std::fs::create_dir(run.dir().join("1.json")).unwrap();
+        app.restore_recovered();
+        assert!(app.error.is_some());
+        assert_eq!(std::fs::read(&old).unwrap(), b"only surviving copy");
+        assert_eq!(app.host.workspace.tabs().len(), 1);
+        drop(app);
+        let mut retry = test_app(Host::default());
+        retry.enable_recovery_in(root.path());
+        assert!(retry.restore_prompt);
+        retry.restore_recovered();
+        assert!(retry.error.is_none());
+        assert_eq!(retry.host.workspace.tabs().len(), 1);
+        retry.recovery.take().unwrap().crash();
+        let last = crate::recovery::Recovery::open(root.path()).unwrap();
+        assert_eq!(last.found().len(), 1);
+        assert_eq!(
+            std::fs::read(&last.found()[0].file).unwrap(),
+            b"only surviving copy"
+        );
     }
 
     #[test]
@@ -5454,13 +5497,12 @@ mod tests {
                 .flatten()
             })
             .map(rect)
-            .filter(|candidate| {
+            .find(|candidate| {
                 candidate.center().y >= body.top()
                     && candidate.center().y <= body.bottom()
                     && candidate.left() >= body.left()
                     && candidate.right() <= body.right()
             })
-            .next()
             .expect("active tab icon accessible inside its body");
         let close_label = format!("关闭 {}", tab.title);
         let close = update
