@@ -1128,6 +1128,7 @@ fn current_heading(app: &TextApp) -> u8 {
 }
 
 fn find_bar(app: &mut TextApp, ui: &mut Ui) {
+    let close_label = tr(app, "关闭");
     let focus = std::mem::take(&mut app.find.focus);
     let mut close = false;
     if let Some(mut line) = app.find.goto.take() {
@@ -1146,8 +1147,7 @@ fn find_bar(app: &mut TextApp, ui: &mut Ui) {
                     app.jump_to_line(number.saturating_sub(1));
                 }
                 close = true;
-            } else if ui.input(|i| i.key_pressed(Key::Escape)) || tool(ui, "✕", tr(app, "关闭"))
-            {
+            } else if ui.input(|i| i.key_pressed(Key::Escape)) || ui.button(close_label).clicked() {
                 close = true;
             } else {
                 app.find.goto = Some(line);
@@ -1211,7 +1211,7 @@ fn find_bar(app: &mut TextApp, ui: &mut Ui) {
             app.find.replace = true;
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            if tool(ui, "✕", tr(app, "关闭")) {
+            if ui.button(close_label).clicked() {
                 close = true;
             }
         });
@@ -1933,7 +1933,9 @@ fn editor(app: &mut TextApp, ui: &mut Ui) {
         if let Some(mut toggle) = edit::toggle_task(&app.text, marker) {
             toggle.selection = selection;
             app.apply(toggle);
-            app.focus_text = false;
+            // Keep keyboard undo available without scrolling back to a caret
+            // that may be several screens away from the task being clicked.
+            app.scroll_to = None;
         }
     }
     if let Some(link) = clicked_link {
@@ -2091,9 +2093,31 @@ mod tests {
         }
     }
 
+    fn scroll_to_bottom(pos: egui::Pos2) -> Vec<egui::Event> {
+        use egui::{Event, MouseWheelSource, MouseWheelUnit, TouchPhase};
+        vec![
+            Event::PointerMoved(pos),
+            Event::MouseWheel {
+                unit: MouseWheelUnit::Point,
+                delta: vec2(0.0, -50_000.0),
+                phase: TouchPhase::Move,
+                source: MouseWheelSource::Unknown,
+                modifiers: Modifiers::NONE,
+            },
+        ]
+    }
+
+    fn primary_button(pos: egui::Pos2, pressed: bool) -> egui::Event {
+        egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        }
+    }
+
     #[test]
     fn scrolling_a_long_outline_and_clicking_a_late_heading_uses_its_byte_offset() {
-        use egui::{Event, MouseWheelSource, MouseWheelUnit, TouchPhase};
         let text: String = (0..800).map(|i| format!("## 标题 {i}\n")).collect();
         let mut app = TextApp::from_bytes(Kind::Markdown, "headings.md", text.as_bytes()).unwrap();
         app.cache.parsed = Some(markdown::parse(&text));
@@ -2110,17 +2134,7 @@ mod tests {
         for _ in 0..2 {
             run(vec![]).drop_without_applying_deltas();
         }
-        run(vec![
-            Event::PointerMoved(pos2(50.0, 100.0)),
-            Event::MouseWheel {
-                unit: MouseWheelUnit::Point,
-                delta: vec2(0.0, -50_000.0),
-                phase: TouchPhase::Move,
-                source: MouseWheelSource::Unknown,
-                modifiers: Modifiers::NONE,
-            },
-        ])
-        .drop_without_applying_deltas();
+        run(scroll_to_bottom(pos2(50.0, 100.0))).drop_without_applying_deltas();
         for _ in 0..30 {
             run(vec![]).drop_without_applying_deltas();
         }
@@ -2138,13 +2152,8 @@ mod tests {
         output.drop_without_applying_deltas();
         for pressed in [true, false] {
             run(vec![
-                Event::PointerMoved(pos),
-                Event::PointerButton {
-                    pos,
-                    button: egui::PointerButton::Primary,
-                    pressed,
-                    modifiers: Modifiers::NONE,
-                },
+                egui::Event::PointerMoved(pos),
+                primary_button(pos, pressed),
             ])
             .drop_without_applying_deltas();
         }
@@ -2325,6 +2334,43 @@ mod tests {
     }
 
     #[test]
+    fn find_and_line_navigation_have_a_localized_close_button() {
+        for (zh, command, label) in [
+            (true, "edit.find", "关闭"),
+            (false, "edit.goToLine", "Close"),
+        ] {
+            let mut app = TextApp::new(Kind::PlainText);
+            let ctx = egui::Context::default();
+            app.zh = zh;
+            app.command(command, json!({})).unwrap();
+            frame(&mut app, &ctx, 900.0, vec![]).drop_without_applying_deltas();
+            let output = frame(&mut app, &ctx, 900.0, vec![]);
+            let pos = output
+                .shapes
+                .iter()
+                .find_map(|s| match &s.shape {
+                    Shape::Text(t) if t.galley.job.text == label => {
+                        Some(t.pos + t.galley.size() * 0.5)
+                    }
+                    _ => None,
+                })
+                .expect("close button uses the interface language");
+            output.drop_without_applying_deltas();
+            for pressed in [true, false] {
+                frame(
+                    &mut app,
+                    &ctx,
+                    900.0,
+                    vec![egui::Event::PointerMoved(pos), primary_button(pos, pressed)],
+                )
+                .drop_without_applying_deltas();
+            }
+            assert!(!app.find.open);
+            assert!(!app.dirty());
+        }
+    }
+
+    #[test]
     fn task_click_survives_a_frame_between_press_and_release() {
         let text = "# Project\n\n- [x] first\n- [ ] second\n";
         let mut app = TextApp::from_bytes(Kind::Markdown, "tasks.md", text.as_bytes()).unwrap();
@@ -2337,29 +2383,63 @@ mod tests {
         draw(&mut app, vec![]);
         draw(&mut app, vec![]);
         let pos = ctx.read_response(id).expect("visible task").rect.center();
-        let button = |pos, pressed| egui::Event::PointerButton {
-            pos,
-            button: egui::PointerButton::Primary,
-            pressed,
-            modifiers: Modifiers::NONE,
-        };
         let away = pos + vec2(50.0, 0.0);
         for release in [away, pos] {
             draw(&mut app, vec![egui::Event::PointerMoved(pos)]);
-            draw(&mut app, vec![button(pos, true)]);
+            draw(&mut app, vec![primary_button(pos, true)]);
             draw(&mut app, vec![]);
             assert_eq!(app.text(), text, "a press alone must not toggle a task");
             draw(&mut app, vec![egui::Event::PointerMoved(release)]);
-            draw(&mut app, vec![button(release, false)]);
+            draw(&mut app, vec![primary_button(release, false)]);
             draw(&mut app, vec![]);
             if release == away {
                 assert_eq!(app.text(), text, "dragging away cancels the click");
             }
         }
         assert_eq!(app.text(), text.replace("[ ]", "[x]"));
-        app.command("edit.undo", json!({})).unwrap();
+        draw(&mut app, vec![shortcut(Key::Z, Modifiers::COMMAND)]);
         assert_eq!(app.text(), text);
         assert!(!app.dirty());
+    }
+
+    #[test]
+    fn task_click_keeps_the_scrolled_list_in_view() {
+        let text: String = (0..250).map(|n| format!("- [ ] item {n}\n")).collect();
+        let mut app = TextApp::from_bytes(Kind::Markdown, "tasks.md", text.as_bytes()).unwrap();
+        let ctx = egui::Context::default();
+        let draw = |app: &mut TextApp, events| {
+            frame(app, &ctx, 900.0, events).drop_without_applying_deltas();
+        };
+        let marker = text.find("[ ] item 245").unwrap();
+        let id = app.id.with(("task", marker));
+        draw(&mut app, vec![]);
+        draw(&mut app, vec![]);
+        assert!(ctx.read_response(id).is_none());
+        draw(&mut app, scroll_to_bottom(pos2(440.0, 300.0)));
+        for _ in 0..30 {
+            draw(&mut app, vec![]);
+        }
+        let pos = ctx
+            .read_response(id)
+            .expect("late task is visible")
+            .rect
+            .center();
+        for pressed in [true, false] {
+            draw(
+                &mut app,
+                vec![egui::Event::PointerMoved(pos), primary_button(pos, pressed)],
+            );
+        }
+        for _ in 0..15 {
+            draw(&mut app, vec![]);
+        }
+        assert_eq!(app.text(), text.replace("[ ] item 245", "[x] item 245"));
+        assert!(
+            ctx.read_response(id)
+                .expect("task stayed visible")
+                .rect
+                .contains(pos)
+        );
     }
 
     #[test]
