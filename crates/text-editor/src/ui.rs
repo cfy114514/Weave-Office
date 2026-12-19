@@ -1781,15 +1781,24 @@ fn editor(app: &mut TextApp, ui: &mut Ui) {
                         let center =
                             pos2((start.left() + end.left()) / 2.0, start.center().y + 0.5);
                         let check = Rect::from_center_size(center, Vec2::splat(side_len));
-                        let response = ui.interact(
-                            check.expand(3.0),
-                            app.id.with(("task", marker.start)),
-                            Sense::click(),
-                        );
-                        if response.clicked() && !reading {
-                            clicked_task = Some(marker.start);
-                        }
-                        let hovered = response.hovered();
+                        // Own the press as well as the click. Otherwise TextEdit
+                        // starts a selection underneath and reveals the source
+                        // before we receive the release on a later frame.
+                        let hovered = if reading {
+                            false
+                        } else {
+                            let response = ui.interact(
+                                check.expand(3.0),
+                                app.id.with(("task", marker.start)),
+                                Sense::click_and_drag(),
+                            );
+                            if response.clicked() {
+                                clicked_task = Some(marker.start);
+                            }
+                            response
+                                .on_hover_cursor(egui::CursorIcon::PointingHand)
+                                .hovered()
+                        };
                         if *checked {
                             over.push(Shape::rect_filled(check, 3.0, palette.accent));
                             let a = pos2(check.left() + side_len * 0.22, check.center().y);
@@ -2313,6 +2322,44 @@ mod tests {
         assert_eq!(percent_decode("%E4%B8%AD"), "中");
         assert_eq!(percent_decode("bad%zz"), "bad%zz");
         assert_eq!(slug("Hello World"), "hello-world");
+    }
+
+    #[test]
+    fn task_click_survives_a_frame_between_press_and_release() {
+        let text = "# Project\n\n- [x] first\n- [ ] second\n";
+        let mut app = TextApp::from_bytes(Kind::Markdown, "tasks.md", text.as_bytes()).unwrap();
+        let ctx = egui::Context::default();
+        let marker = text.find("[ ]").unwrap();
+        let id = app.id.with(("task", marker));
+        let draw = |app: &mut TextApp, events| {
+            frame(app, &ctx, 900.0, events).drop_without_applying_deltas();
+        };
+        draw(&mut app, vec![]);
+        draw(&mut app, vec![]);
+        let pos = ctx.read_response(id).expect("visible task").rect.center();
+        let button = |pos, pressed| egui::Event::PointerButton {
+            pos,
+            button: egui::PointerButton::Primary,
+            pressed,
+            modifiers: Modifiers::NONE,
+        };
+        let away = pos + vec2(50.0, 0.0);
+        for release in [away, pos] {
+            draw(&mut app, vec![egui::Event::PointerMoved(pos)]);
+            draw(&mut app, vec![button(pos, true)]);
+            draw(&mut app, vec![]);
+            assert_eq!(app.text(), text, "a press alone must not toggle a task");
+            draw(&mut app, vec![egui::Event::PointerMoved(release)]);
+            draw(&mut app, vec![button(release, false)]);
+            draw(&mut app, vec![]);
+            if release == away {
+                assert_eq!(app.text(), text, "dragging away cancels the click");
+            }
+        }
+        assert_eq!(app.text(), text.replace("[ ]", "[x]"));
+        app.command("edit.undo", json!({})).unwrap();
+        assert_eq!(app.text(), text);
+        assert!(!app.dirty());
     }
 
     #[test]
