@@ -15,3 +15,6 @@ weave-text-editor = { path = "../text-editor" }
 serde_json = "1"
 # Pictures in documents; the app already links these decoders.
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp"] }
+
+[dev-dependencies]
+tempfile = "3"

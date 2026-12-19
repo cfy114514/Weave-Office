@@ -9,3 +9,4 @@ path = "src/lib.rs"
 
 [dev-dependencies]
 skrifa = "0.44"
+tempfile = "3"

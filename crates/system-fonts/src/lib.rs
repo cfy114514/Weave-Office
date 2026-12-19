@@ -85,7 +85,9 @@ pub struct Catalog {
 impl Catalog {
     /// The faces grouped by file, in walk order.
     pub fn files(&self) -> impl Iterator<Item = (&Path, &[Face])> {
-        self.faces.chunk_by(|a, b| a.path == b.path).map(|run| (run[0].path.as_path(), run))
+        self.faces
+            .chunk_by(|a, b| a.path == b.path)
+            .map(|run| (run[0].path.as_path(), run))
     }
 }
 
@@ -97,7 +99,10 @@ struct Shared {
 
 fn shared() -> &'static Shared {
     static SHARED: OnceLock<Shared> = OnceLock::new();
-    SHARED.get_or_init(|| Shared { current: RwLock::new(None), scanning: Mutex::new(0) })
+    SHARED.get_or_init(|| Shared {
+        current: RwLock::new(None),
+        scanning: Mutex::new(0),
+    })
 }
 
 /// The installed fonts, scanned on first use (a caller arriving during the scan waits for it).
@@ -130,14 +135,22 @@ fn scan_locked(s: &Shared, generation: &mut u64) -> Arc<Catalog> {
     *generation += 1;
     let dirs = font_dirs();
     let faces = scan_dirs(&dirs);
-    let next = Arc::new(Catalog { dirs, faces, generation: *generation });
+    let next = Arc::new(Catalog {
+        dirs,
+        faces,
+        generation: *generation,
+    });
     *s.current.write().unwrap_or_else(PoisonError::into_inner) = Some(next.clone());
     next
 }
 
 /// The catalog if a scan has finished, else `None`: never blocks on the disk.
 pub fn scanned() -> Option<Arc<Catalog>> {
-    shared().current.read().unwrap_or_else(PoisonError::into_inner).clone()
+    shared()
+        .current
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
 }
 
 /// Start the first scan on a background thread unless one has run or is running. A failed
@@ -146,9 +159,11 @@ pub fn start_scan() {
     static STARTED: OnceLock<()> = OnceLock::new();
     STARTED.get_or_init(|| {
         if cfg!(not(target_arch = "wasm32")) && scanned().is_none() {
-            let _ = std::thread::Builder::new().name("font-scan".into()).spawn(|| {
-                catalog();
-            });
+            let _ = std::thread::Builder::new()
+                .name("font-scan".into())
+                .spawn(|| {
+                    catalog();
+                });
         }
     });
 }
@@ -160,9 +175,18 @@ pub fn font_dirs() -> Vec<PathBuf> {
     if cfg!(target_arch = "wasm32") {
         return dirs;
     }
-    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE")).map(PathBuf::from);
+    let home = std::env::var_os("HOME")
+        .or_else(|| std::env::var_os("USERPROFILE"))
+        .map(PathBuf::from);
     if cfg!(target_os = "macos") {
-        dirs.extend(["/System/Library/Fonts", "/System/Library/Fonts/Supplemental", "/Library/Fonts"].map(Into::into));
+        dirs.extend(
+            [
+                "/System/Library/Fonts",
+                "/System/Library/Fonts/Supplemental",
+                "/Library/Fonts",
+            ]
+            .map(Into::into),
+        );
         if let Some(h) = &home {
             dirs.push(h.join("Library/Fonts"));
             // Fonts Microsoft Office downloads on demand (Aptos…), used where Office put them.
@@ -170,20 +194,33 @@ pub fn font_dirs() -> Vec<PathBuf> {
         }
         // Fonts Office installs inside its apps.
         for app in ["Microsoft PowerPoint", "Microsoft Word", "Microsoft Excel"] {
-            dirs.push(PathBuf::from(format!("/Applications/{app}.app/Contents/Resources/DFonts")));
+            dirs.push(PathBuf::from(format!(
+                "/Applications/{app}.app/Contents/Resources/DFonts"
+            )));
         }
         // Fonts macOS ships as assets (PingFang, Yu Mincho, …): com_apple_MobileAsset_Font<N>
         // (`Assets` before macOS 11, `AssetsV2` since).
-        for parent in ["/System/Library/AssetsV2", "/System/Library/AssetsV2/PreinstalledAssetsV2/InstallWithOs", "/System/Library/Assets"] {
-            let Ok(entries) = std::fs::read_dir(parent) else { continue };
+        for parent in [
+            "/System/Library/AssetsV2",
+            "/System/Library/AssetsV2/PreinstalledAssetsV2/InstallWithOs",
+            "/System/Library/Assets",
+        ] {
+            let Ok(entries) = std::fs::read_dir(parent) else {
+                continue;
+            };
             for e in entries.flatten() {
-                if e.file_name().to_string_lossy().starts_with("com_apple_MobileAsset_Font") {
+                if e.file_name()
+                    .to_string_lossy()
+                    .starts_with("com_apple_MobileAsset_Font")
+                {
                     dirs.push(e.path());
                 }
             }
         }
     } else if cfg!(windows) {
-        let root = std::env::var_os("WINDIR").map(PathBuf::from).unwrap_or_else(|| "C:\\Windows".into());
+        let root = std::env::var_os("WINDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| "C:\\Windows".into());
         dirs.push(root.join("Fonts"));
         if let Some(l) = std::env::var_os("LOCALAPPDATA") {
             let l = PathBuf::from(l);
@@ -198,14 +235,30 @@ pub fn font_dirs() -> Vec<PathBuf> {
             dirs.push(h.join(".local/share/fonts"));
         }
         let env = |k: &str| std::env::var_os(k).map(|v| v.to_string_lossy().into_owned());
-        dirs.extend(xdg_font_dirs(env("XDG_DATA_HOME").as_deref(), env("XDG_DATA_DIRS").as_deref(), home.as_deref()));
+        dirs.extend(xdg_font_dirs(
+            env("XDG_DATA_HOME").as_deref(),
+            env("XDG_DATA_DIRS").as_deref(),
+            home.as_deref(),
+        ));
         // Inside Flatpak the host's system, local and user fonts are mounted here (after
         // 1.19.2 also ~/.fonts, at user-fonts-legacy when the XDG user font folder exists too).
-        dirs.extend(["/run/host/fonts", "/run/host/local-fonts", "/run/host/user-fonts", "/run/host/user-fonts-legacy"].map(Into::into));
+        dirs.extend(
+            [
+                "/run/host/fonts",
+                "/run/host/local-fonts",
+                "/run/host/user-fonts",
+                "/run/host/user-fonts-legacy",
+            ]
+            .map(Into::into),
+        );
         // Folders fontconfig is configured with (NixOS, Guix, custom setups).
         for conf in fontconfig_files() {
             if let Ok(text) = std::fs::read_to_string(&conf) {
-                dirs.extend(fontconfig_dirs(&text, env("XDG_DATA_HOME").as_deref(), home.as_deref()));
+                dirs.extend(fontconfig_dirs(
+                    &text,
+                    env("XDG_DATA_HOME").as_deref(),
+                    home.as_deref(),
+                ));
             }
         }
     }
@@ -216,7 +269,11 @@ pub fn font_dirs() -> Vec<PathBuf> {
 
 /// `<data dir>/fonts` for `XDG_DATA_HOME` (default `~/.local/share`) and each `XDG_DATA_DIRS`
 /// entry (default `/usr/local/share:/usr/share`).
-fn xdg_font_dirs(data_home: Option<&str>, data_dirs: Option<&str>, home: Option<&Path>) -> Vec<PathBuf> {
+fn xdg_font_dirs(
+    data_home: Option<&str>,
+    data_dirs: Option<&str>,
+    home: Option<&Path>,
+) -> Vec<PathBuf> {
     let mut v = vec![];
     match data_home.filter(|d| !d.is_empty()) {
         Some(d) => v.push(Path::new(d).join("fonts")),
@@ -226,16 +283,30 @@ fn xdg_font_dirs(data_home: Option<&str>, data_dirs: Option<&str>, home: Option<
             }
         }
     }
-    let dirs = data_dirs.filter(|d| !d.is_empty()).unwrap_or("/usr/local/share:/usr/share");
-    v.extend(dirs.split(':').filter(|d| d.starts_with('/')).take(64).map(|d| Path::new(d).join("fonts")));
+    let dirs = data_dirs
+        .filter(|d| !d.is_empty())
+        .unwrap_or("/usr/local/share:/usr/share");
+    v.extend(
+        dirs.split(':')
+            .filter(|d| d.starts_with('/'))
+            .take(64)
+            .map(|d| Path::new(d).join("fonts")),
+    );
     v
 }
 
 /// The fontconfig configuration files: `/etc/fonts/fonts.conf`, `local.conf` and `conf.d/*.conf`.
 fn fontconfig_files() -> Vec<PathBuf> {
-    let mut v = vec![PathBuf::from("/etc/fonts/fonts.conf"), PathBuf::from("/etc/fonts/local.conf")];
+    let mut v = vec![
+        PathBuf::from("/etc/fonts/fonts.conf"),
+        PathBuf::from("/etc/fonts/local.conf"),
+    ];
     if let Ok(entries) = std::fs::read_dir("/etc/fonts/conf.d") {
-        let mut files: Vec<_> = entries.flatten().map(|e| e.path()).filter(|p| p.extension().is_some_and(|x| x == "conf")).collect();
+        let mut files: Vec<_> = entries
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.extension().is_some_and(|x| x == "conf"))
+            .collect();
         files.sort();
         files.truncate(512);
         v.extend(files);
@@ -258,14 +329,19 @@ fn fontconfig_dirs(text: &str, data_home: Option<&str>, home: Option<&Path>) -> 
         let Some(gt) = after.find('>') else { break };
         let attrs = &after[..gt];
         let body = &after[gt + 1..];
-        let Some(end) = body.find("</dir>") else { break };
+        let Some(end) = body.find("</dir>") else {
+            break;
+        };
         let path = body[..end].trim();
         rest = &body[end..];
         if attrs.trim_end().ends_with('/') || path.is_empty() || v.len() >= 64 {
             continue;
         }
         let p = if attrs.contains("prefix=\"xdg\"") {
-            let base = data_home.filter(|d| !d.is_empty()).map(PathBuf::from).or_else(|| home.map(|h| h.join(".local/share")));
+            let base = data_home
+                .filter(|d| !d.is_empty())
+                .map(PathBuf::from)
+                .or_else(|| home.map(|h| h.join(".local/share")));
             base.map(|b| b.join(path))
         } else if let Some(r) = path.strip_prefix("~/") {
             home.map(|h| h.join(r))
@@ -283,35 +359,58 @@ fn fontconfig_dirs(text: &str, data_home: Option<&str>, home: Option<&Path>) -> 
 /// once however links lead back to it). Only regular font files are opened: opening a FIFO named
 /// like a font would block until something writes to it.
 pub fn scan_dirs(dirs: &[PathBuf]) -> Vec<Face> {
+    scan_with_limit(dirs, MAX_SCAN_ENTRIES)
+}
+
+fn scan_with_limit(dirs: &[PathBuf], mut remaining: usize) -> Vec<Face> {
     let mut found = Vec::new();
     if cfg!(target_arch = "wasm32") {
         return found;
     }
     let mut stack: Vec<(PathBuf, usize)> = dirs.iter().rev().map(|d| (d.clone(), 0)).collect();
     let mut visited = std::collections::HashSet::new();
-    let mut entries = 0usize;
     while let Some((dir, depth)) = stack.pop() {
+        if remaining == 0 {
+            break;
+        }
         if !visited.insert(std::fs::canonicalize(&dir).unwrap_or_else(|_| dir.clone())) {
             continue;
         }
-        let Ok(rd) = std::fs::read_dir(&dir) else { continue };
-        let mut listed: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-        // A fixed order, so two scans of one folder list its faces alike.
-        listed.sort();
-        for p in listed {
-            entries += 1;
-            if entries > MAX_SCAN_ENTRIES {
-                stack.clear();
-                break;
+        let Ok(rd) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        // Charge entries before collecting or sorting them. Most non-font
+        // files can be skipped using the type returned by the directory.
+        let mut listed = Vec::new();
+        for entry in rd.take(remaining) {
+            remaining -= 1;
+            let Ok(entry) = entry else { continue };
+            let p = entry.path();
+            if let Ok(kind) = entry.file_type()
+                && !kind.is_dir()
+                && !kind.is_symlink()
+                && (!kind.is_file() || !is_font_name(&p))
+            {
+                continue;
             }
-            let Ok(meta) = std::fs::metadata(&p) else { continue };
+            listed.push(p);
+        }
+        listed.sort_unstable();
+        for p in listed {
+            let Ok(meta) = std::fs::metadata(&p) else {
+                continue;
+            };
             if meta.is_dir() {
                 if depth < MAX_SCAN_DEPTH {
                     stack.push((p, depth + 1));
                 }
                 continue;
             }
-            if !is_font_name(&p) || !meta.is_file() || meta.len() <= 12 || meta.len() > MAX_FONT_FILE {
+            if !is_font_name(&p)
+                || !meta.is_file()
+                || meta.len() <= 12
+                || meta.len() > MAX_FONT_FILE
+            {
                 continue;
             }
             found.extend(file_faces(&p, meta.len()));
@@ -322,13 +421,21 @@ pub fn scan_dirs(dirs: &[PathBuf]) -> Vec<Face> {
 
 /// Whether `path` is named like an OpenType font or collection.
 fn is_font_name(path: &Path) -> bool {
-    path.extension().and_then(std::ffi::OsStr::to_str).is_some_and(|e| matches!(e.to_ascii_lowercase().as_str(), "ttf" | "otf" | "ttc" | "otc"))
+    path.extension()
+        .and_then(std::ffi::OsStr::to_str)
+        .is_some_and(|e| {
+            ["ttf", "otf", "ttc", "otc"]
+                .iter()
+                .any(|ext| e.eq_ignore_ascii_case(ext))
+        })
 }
 
 /// The faces of the font file at `path`, reading only its table directories and the tables kept.
 pub fn file_faces(path: &Path, file_len: u64) -> Vec<Face> {
     use std::io::{Read, Seek, SeekFrom};
-    let Ok(mut file) = std::fs::File::open(path) else { return vec![] };
+    let Ok(mut file) = std::fs::File::open(path) else {
+        return vec![];
+    };
     let mut read_at = |offset: u64, len: usize| -> Option<Vec<u8>> {
         if offset.checked_add(len as u64)? > file_len {
             return None;
@@ -338,23 +445,44 @@ pub fn file_faces(path: &Path, file_len: u64) -> Vec<Face> {
         file.read_exact(&mut buf).ok()?;
         Some(buf)
     };
-    let Some(head) = read_at(0, 12) else { return vec![] };
+    let Some(head) = read_at(0, 12) else {
+        return vec![];
+    };
     // A collection lists where each face's table directory starts.
     let starts: Vec<u32> = if head.starts_with(b"ttcf") {
         let n = be32(&head, 8).unwrap_or(0).min(MAX_FACES) as usize;
-        read_at(12, n * 4).map(|b| b.chunks_exact(4).map(|c| u32::from_be_bytes([c[0], c[1], c[2], c[3]])).collect()).unwrap_or_default()
+        read_at(12, n * 4)
+            .map(|b| {
+                b.chunks_exact(4)
+                    .map(|c| u32::from_be_bytes([c[0], c[1], c[2], c[3]]))
+                    .collect()
+            })
+            .unwrap_or_default()
     } else {
         vec![0]
     };
     let mut faces = Vec::new();
     for (index, start) in starts.into_iter().enumerate() {
-        let Some(dir) = read_at(start.into(), 12) else { continue };
-        let Some(count) = dir.get(4..6).map(|b| usize::from(u16::from_be_bytes([b[0], b[1]]))) else { continue };
-        let Some(records) = read_at(u64::from(start) + 12, count * 16) else { continue };
-        let records: Vec<&[u8]> = records.chunks_exact(16).collect();
-        let tags: Vec<[u8; 4]> = records.iter().map(|r| [r[0], r[1], r[2], r[3]]).collect();
+        // A single-face font's file header is its table directory header.
+        let directory;
+        let dir = if start == 0 {
+            &head
+        } else {
+            let Some(bytes) = read_at(start.into(), 12) else {
+                continue;
+            };
+            directory = bytes;
+            &directory
+        };
+        let Some(count) = be16(dir, 4).map(usize::from) else {
+            continue;
+        };
+        let Some(records) = read_at(u64::from(start) + 12, count * 16) else {
+            continue;
+        };
+        let records = records.chunks_exact(16);
         let mut table = |tag: &[u8; 4]| -> Option<Vec<u8>> {
-            let rec = records.iter().find(|r| r.starts_with(tag))?;
+            let rec = records.clone().find(|r| r.starts_with(tag))?;
             let (offset, len) = (be32(rec, 8)?, be32(rec, 12)?);
             if len > MAX_TABLE {
                 return None;
@@ -362,10 +490,18 @@ pub fn file_faces(path: &Path, file_len: u64) -> Vec<Face> {
             read_at(offset.into(), len as usize)
         };
         let Some(name) = table(b"name") else { continue };
-        let mut kept: Vec<([u8; 4], Vec<u8>)> = table(b"OS/2").map(|t| (*b"OS/2", t)).into_iter().collect();
+        let mut kept: Vec<([u8; 4], Vec<u8>)> =
+            table(b"OS/2").map(|t| (*b"OS/2", t)).into_iter().collect();
         kept.extend(table(b"fvar").map(|t| (*b"fvar", t)));
         kept.push((*b"name", compact_name_table(&name).unwrap_or(name)));
-        faces.push(Face { path: path.to_path_buf(), file_len, index: index as u32, tags, tables: mini_font(&kept).into() });
+        let tags = records.map(|r| [r[0], r[1], r[2], r[3]]).collect();
+        faces.push(Face {
+            path: path.to_path_buf(),
+            file_len,
+            index: index as u32,
+            tags,
+            tables: mini_font(&kept).into(),
+        });
     }
     faces
 }
@@ -375,7 +511,8 @@ fn be16(b: &[u8], at: usize) -> Option<u16> {
 }
 
 fn be32(b: &[u8], at: usize) -> Option<u32> {
-    b.get(at..at + 4).map(|s| u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
+    b.get(at..at + 4)
+        .map(|s| u32::from_be_bytes([s[0], s[1], s[2], s[3]]))
 }
 
 /// `name` with only the records [`kept_name`] keeps (and, in a version 1 table, its language
@@ -390,17 +527,33 @@ fn compact_name_table(table: &[u8]) -> Option<Vec<u8>> {
     let records_end = 6 + count * 12;
     let lang_tags: Vec<(u16, u16)> = if version == 1 {
         let n = usize::from(be16(table, records_end)?);
-        (0..n).map(|i| Some((be16(table, records_end + 2 + i * 4)?, be16(table, records_end + 4 + i * 4)?))).collect::<Option<_>>()?
+        (0..n)
+            .map(|i| {
+                Some((
+                    be16(table, records_end + 2 + i * 4)?,
+                    be16(table, records_end + 4 + i * 4)?,
+                ))
+            })
+            .collect::<Option<_>>()?
     } else {
         Vec::new()
     };
-    let text = |len: u16, offset: u16| table.get(storage + usize::from(offset)..storage + usize::from(offset) + usize::from(len));
+    let text = |len: u16, offset: u16| {
+        table.get(storage + usize::from(offset)..storage + usize::from(offset) + usize::from(len))
+    };
     let mut records: Vec<[u16; 4]> = Vec::new();
     let mut strings: Vec<&[u8]> = Vec::new();
     for i in 0..count {
         let at = 6 + i * 12;
         let field = |k: usize| be16(table, at + k * 2);
-        let (platform, encoding, language, id, len, offset) = (field(0)?, field(1)?, field(2)?, field(3)?, field(4)?, field(5)?);
+        let (platform, encoding, language, id, len, offset) = (
+            field(0)?,
+            field(1)?,
+            field(2)?,
+            field(3)?,
+            field(4)?,
+            field(5)?,
+        );
         if !kept_name(id) {
             continue;
         }
@@ -408,9 +561,28 @@ fn compact_name_table(table: &[u8]) -> Option<Vec<u8>> {
         records.push([platform, encoding, language, id]);
         strings.push(s);
     }
-    let lang_strings: Vec<&[u8]> = lang_tags.iter().map(|&(len, offset)| text(len, offset).unwrap_or(&[])).collect();
-    let header = 6 + records.len() * 12 + if version == 1 { 2 + lang_strings.len() * 4 } else { 0 };
-    let mut out = Vec::with_capacity(header + strings.iter().chain(&lang_strings).map(|s| s.len()).sum::<usize>());
+    let lang_strings: Vec<&[u8]> = lang_tags
+        .iter()
+        .map(|&(len, offset)| text(len, offset).unwrap_or(&[]))
+        .collect();
+    let header = 6
+        + records.len() * 12
+        + if version == 1 {
+            2 + lang_strings.len() * 4
+        } else {
+            0
+        };
+    // Records may all point at the same string. Keep the original bounded
+    // table when copying each reference would make it larger.
+    u16::try_from(header).ok()?;
+    let capacity = strings
+        .iter()
+        .chain(&lang_strings)
+        .try_fold(header, |size, s| {
+            size.checked_add(s.len())
+                .filter(|&next| next <= table.len())
+        })?;
+    let mut out = Vec::with_capacity(capacity);
     let push = |out: &mut Vec<u8>, v: usize| -> Option<()> {
         out.extend_from_slice(&u16::try_from(v).ok()?.to_be_bytes());
         Some(())
@@ -445,7 +617,13 @@ fn compact_name_table(table: &[u8]) -> Option<Vec<u8>> {
 pub fn mini_font(tables: &[([u8; 4], Vec<u8>)]) -> Vec<u8> {
     let mut tables: Vec<&([u8; 4], Vec<u8>)> = tables.iter().collect();
     tables.sort_by_key(|(tag, _)| *tag);
-    let mut font = Vec::new();
+    let size = 12
+        + 16 * tables.len()
+        + tables
+            .iter()
+            .map(|(_, data)| data.len().next_multiple_of(4))
+            .sum::<usize>();
+    let mut font = Vec::with_capacity(size);
     font.extend_from_slice(&0x0001_0000_u32.to_be_bytes());
     // numTables, then searchRange, entrySelector and rangeShift (which readers don't need).
     font.extend_from_slice(&u16::try_from(tables.len()).unwrap_or(0).to_be_bytes());

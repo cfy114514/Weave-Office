@@ -103,7 +103,7 @@ impl Palette {
 }
 
 /// What the layout needs to know besides the text.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub struct Style {
     pub palette: Palette,
     pub size: f32,
@@ -374,7 +374,12 @@ mod tests {
             "---\na: b\n---\n",
         ] {
             let parsed = parse(text);
-            for reveal in [Reveal::All, Reveal::None, Reveal::Lines(&[0..3])] {
+            let first_line = 0..3;
+            for reveal in [
+                Reveal::All,
+                Reveal::None,
+                Reveal::Lines(std::slice::from_ref(&first_line)),
+            ] {
                 covers_text(&markdown_job(text, &parsed, reveal, &style()));
             }
         }
@@ -384,7 +389,13 @@ mod tests {
     fn hidden_markup_only_away_from_the_cursor() {
         let text = "**b**\n**c**";
         let parsed = parse(text);
-        let job = markdown_job(text, &parsed, Reveal::Lines(&[0..5]), &style());
+        let first_line = 0..5;
+        let job = markdown_job(
+            text,
+            &parsed,
+            Reveal::Lines(std::slice::from_ref(&first_line)),
+            &style(),
+        );
         let color_at = |at: usize| {
             job.sections
                 .iter()

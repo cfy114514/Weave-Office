@@ -96,7 +96,7 @@ impl Toggle {
 impl RichApp {
     /// Parse the text again if it changed outside the design view, carrying the selection.
     pub(crate) fn sync_document(&mut self) {
-        if self.cache.doc.is_some() && self.cache.text == self.source.text() {
+        if self.cache.doc.is_some() && self.cache.generation == self.source.generation() {
             return;
         }
         let anchors = match (&self.cache.doc, self.cache.selection) {
@@ -105,8 +105,7 @@ impl RichApp {
             }
             _ => None,
         };
-        let text = self.source.text().to_string();
-        let doc = Document::parse(&text);
+        let doc = Document::parse(self.source.text());
         self.cache.has_scripts = doc.has_scripts_or_stylesheets();
         self.cache.selection = anchors.and_then(|(a, f)| {
             Some(Selection {
@@ -115,7 +114,7 @@ impl RichApp {
             })
         });
         self.cache.doc = Some(doc);
-        self.cache.text = text;
+        self.cache.generation = self.source.generation();
         self.cache.page = None;
         self.cache.styles = None;
     }
@@ -175,7 +174,7 @@ impl RichApp {
         } else {
             self.source.apply(edit);
         }
-        self.cache.text = text;
+        self.cache.generation = self.source.generation();
         self.cache.page = None;
         self.cache.styles = None;
         self.cache.has_scripts = self

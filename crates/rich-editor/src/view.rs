@@ -14,8 +14,8 @@ const MARGIN: f32 = 24.0;
 
 #[derive(Default)]
 pub struct Cache {
-    /// The text the document was parsed from (or serialized from, after an edit here).
-    pub(crate) text: String,
+    /// Revision parsed from source (or serialized after a design edit).
+    pub(crate) generation: u64,
     pub(crate) doc: Option<Document>,
     pub(crate) has_scripts: bool,
     pub(crate) selection: Option<crate::Selection>,
@@ -25,7 +25,8 @@ pub struct Cache {
     pub(crate) page: Option<(f32, Page)>,
     /// Computed styles of the document's nodes.
     pub(crate) styles: Option<Vec<crate::style::Style>>,
-    pixels_per_point: f32,
+    /// Cached with the viewport's current fonts and DPI, like the page's glyphs.
+    font_probe: Option<std::sync::Arc<egui::Galley>>,
     /// Characters on the page (for the status bar).
     characters: usize,
     /// Where vertical caret moves keep to, in page coordinates.
@@ -115,16 +116,25 @@ fn families(ctx: &egui::Context) -> Families {
     })
 }
 
-/// Lay the page out again if the document, the width or the scale changed.
+/// Replacing fonts can invalidate glyph coordinates even at the same scale.
 fn ensure_page(app: &mut RichApp, ctx: &egui::Context, width: f32) {
-    let ppp = ctx.pixels_per_point();
-    let stale = match &app.cache.page {
-        Some((w, _)) => *w != width || app.cache.pixels_per_point != ppp,
-        None => true,
-    };
-    if stale && let Some(doc) = &app.cache.doc {
+    let probe = ctx.fonts_mut(|fonts| {
+        fonts.layout_no_wrap("0".into(), egui::FontId::proportional(14.0), Color32::BLACK)
+    });
+    if let Some((w, _)) = &app.cache.page
+        && *w == width
+        && app
+            .cache
+            .font_probe
+            .as_ref()
+            .is_some_and(|previous| std::sync::Arc::ptr_eq(previous, &probe))
+    {
+        return;
+    }
+    if let Some(doc) = &app.cache.doc {
         let families = families(ctx);
         let page = layout::layout(doc, width, ctx, &families, &mut app.images);
+        app.images.finish_layout();
         app.cache.characters = page
             .items
             .iter()
@@ -139,8 +149,44 @@ fn ensure_page(app: &mut RichApp, ctx: &egui::Context, width: f32) {
             })
             .sum();
         app.cache.page = Some((width, page));
-        app.cache.pixels_per_point = ppp;
+        app.cache.font_probe = Some(probe);
     }
+}
+
+#[test]
+fn page_cache_tracks_the_font_atlas_and_relative_image_folder() {
+    let mut app = RichApp::from_bytes("note.html", b"<p>Weave</p><img src='local.png'>").unwrap();
+    app.sync_document();
+    let render = |app: &mut RichApp, ctx: &egui::Context| {
+        ctx.run_ui(Default::default(), |ui| {
+            ensure_page(app, ui.ctx(), PHONE_WIDTH)
+        })
+        .drop_without_applying_deltas();
+        app.cache
+            .page
+            .as_ref()
+            .unwrap()
+            .1
+            .items
+            .iter()
+            .find_map(|item| {
+                if let Item::Text { galley, .. } = item {
+                    Some(galley.clone())
+                } else {
+                    None
+                }
+            })
+            .unwrap()
+    };
+    let ctx = egui::Context::default();
+    let first = render(&mut app, &ctx);
+    assert!(std::sync::Arc::ptr_eq(&first, &render(&mut app, &ctx)));
+    let fresh = egui::Context::default();
+    let next = render(&mut app, &fresh);
+    assert!(!std::sync::Arc::ptr_eq(&first, &next));
+    app.set_path(Some("elsewhere/note.html".into()));
+    assert!(app.cache.page.is_none());
+    assert!(!app.dirty());
 }
 
 fn canvas(app: &mut RichApp, ui: &mut Ui) {
@@ -220,6 +266,7 @@ fn canvas(app: &mut RichApp, ui: &mut Ui) {
                 }
                 paint(app, ui, &painter, item, origin.to_vec2());
             }
+            app.images.finish_paint();
             paint_selection(app, ui, &painter, &page, origin, focused, response.id);
             app.cache.page = Some((width, page));
         });

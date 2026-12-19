@@ -21,6 +21,9 @@ pub struct Palette {
     pub query: String,
     selected: usize,
     focus: bool,
+    items: Option<Vec<Item>>,
+    filtered: Option<String>,
+    matches: Vec<(usize, Vec<usize>)>,
 }
 
 impl Palette {
@@ -30,6 +33,9 @@ impl Palette {
             query: String::new(),
             selected: 0,
             focus: true,
+            items: None,
+            filtered: None,
+            matches: Vec::new(),
         }
     }
 }
@@ -229,62 +235,78 @@ pub fn files(app: &mut TextApp) -> Vec<Item> {
 /// A fuzzy match of `query` in `text`: every query character in order, ignoring case.
 /// Returns a score (higher is better) and the matched character positions of `text`.
 pub fn fuzzy(query: &str, text: &str) -> Option<(i32, Vec<usize>)> {
-    let query: Vec<char> = query
+    fuzzy_chars(&query_chars(query), text)
+}
+
+fn query_chars(query: &str) -> Vec<char> {
+    query
         .chars()
         .filter(|c| !c.is_whitespace())
         .flat_map(char::to_lowercase)
-        .collect();
+        .collect()
+}
+
+fn fuzzy_chars(query: &[char], text: &str) -> Option<(i32, Vec<usize>)> {
     if query.is_empty() {
         return Some((0, Vec::new()));
     }
-    let chars: Vec<char> = text.chars().collect();
-    let lower: Vec<char> = chars
-        .iter()
-        .map(|c| c.to_lowercase().next().unwrap_or(*c))
-        .collect();
-    let mut positions: Vec<usize> = Vec::with_capacity(query.len());
+    let mut positions: Vec<usize> = Vec::new();
     let mut score = 0;
-    let mut at = 0;
-    for &wanted in &query {
-        let found = (at..lower.len()).find(|&i| lower[i] == wanted)?;
-        let boundary = found == 0
-            || matches!(
-                chars[found - 1],
-                ' ' | '/' | '\\' | '_' | '-' | '.' | '：' | ':'
-            )
-            || (chars[found].is_uppercase() && chars[found - 1].is_lowercase());
-        score += 10;
-        if boundary {
-            score += 15;
+    let mut matched = 0;
+    let mut previous: Option<char> = None;
+    for (index, ch) in text.chars().enumerate() {
+        let before = matched;
+        for part in ch.to_lowercase() {
+            if part == query[matched] {
+                matched += 1;
+                if matched == query.len() {
+                    break;
+                }
+            }
         }
-        if positions.last().is_some_and(|&last| last + 1 == found) {
-            score += 12;
-        } else if let Some(&last) = positions.last() {
-            score -= (found - last - 1).min(10) as i32;
-        } else {
-            score -= found.min(10) as i32;
+        if matched > before {
+            let boundary = previous.is_none_or(|prev| {
+                matches!(prev, ' ' | '/' | '\\' | '_' | '-' | '.' | '：' | ':')
+                    || (ch.is_uppercase() && prev.is_lowercase())
+            });
+            score += if boundary { 25 } else { 10 };
+            if let Some(&last) = positions.last() {
+                if last + 1 == index {
+                    score += 12;
+                } else {
+                    score -= (index - last - 1).min(10) as i32;
+                }
+            } else {
+                score -= index.min(10) as i32;
+            }
+            positions.push(index);
+            if matched == query.len() {
+                return Some((score - (text.chars().count() / 8) as i32, positions));
+            }
         }
-        positions.push(found);
-        at = found + 1;
+        previous = Some(ch);
     }
-    score -= (chars.len() / 8) as i32;
-    Some((score, positions))
+    None
 }
 
 /// `items` that match `query`, best first, with the matched characters of each label.
 pub fn filter(items: &[Item], query: &str) -> Vec<(usize, Vec<usize>)> {
+    let query = query_chars(query);
+    if query.is_empty() {
+        return (0..items.len()).map(|i| (i, Vec::new())).collect();
+    }
     let mut ranked: Vec<(i32, usize, Vec<usize>)> = items
         .iter()
         .enumerate()
         .filter_map(|(index, item)| {
-            if let Some((score, positions)) = fuzzy(query, &item.label) {
+            if let Some((score, positions)) = fuzzy_chars(&query, &item.label) {
                 return Some((score + 5, index, positions));
             }
-            fuzzy(query, &item.alias).map(|(score, _)| (score, index, Vec::new()))
+            fuzzy_chars(&query, &item.alias).map(|(score, _)| (score, index, Vec::new()))
         })
         .collect();
     // A stable sort keeps the table's order among equal scores.
-    ranked.sort_by(|a, b| b.0.cmp(&a.0));
+    ranked.sort_by_key(|item| std::cmp::Reverse(item.0));
     ranked
         .into_iter()
         .map(|(_, index, positions)| (index, positions))
@@ -297,15 +319,18 @@ pub fn open(app: &mut TextApp, mode: Mode) {
 
 /// Draw the open palette and run what the user picks.
 pub fn show(app: &mut TextApp, ctx: &egui::Context) {
-    let Some(mode) = app.palette.as_ref().map(|p| p.mode) else {
+    let Some(mut palette) = app.palette.take() else {
         return;
     };
-    let items = match mode {
-        Mode::Commands => commands(app),
-        Mode::Files => files(app),
-    };
-    let palette = app.palette.as_mut().expect("open palette");
-    let matches = filter(&items, &palette.query);
+    let mode = palette.mode;
+    if palette.items.is_none() {
+        palette.items = match mode {
+            Mode::Commands => Some(commands(app)),
+            Mode::Files if app.path.is_none() || sidebar::ensure_folder(app) => Some(files(app)),
+            Mode::Files => None,
+        };
+    }
+    let items = palette.items.as_deref().unwrap_or_default();
     // Keys the list owns, taken before the text box sees them.
     let (up, down, enter, escape) = ctx.input_mut(|i| {
         (
@@ -315,13 +340,6 @@ pub fn show(app: &mut TextApp, ctx: &egui::Context) {
             i.consume_key(egui::Modifiers::NONE, Key::Escape),
         )
     });
-    if down && !matches.is_empty() {
-        palette.selected = (palette.selected + 1) % matches.len();
-    }
-    if up && !matches.is_empty() {
-        palette.selected = (palette.selected + matches.len() - 1) % matches.len();
-    }
-    palette.selected = palette.selected.min(matches.len().saturating_sub(1));
     let hint = crate::i18n::tr(
         app.zh,
         match mode {
@@ -333,15 +351,13 @@ pub fn show(app: &mut TextApp, ctx: &egui::Context) {
         app.zh,
         match mode {
             Mode::Commands => "没有匹配的命令",
-            Mode::Files if items.is_empty() => "保存后可浏览所在文件夹",
+            Mode::Files if app.path.is_none() => "保存后可浏览所在文件夹",
             Mode::Files => "没有匹配的文件",
         },
     );
-    let mut chosen = enter
-        .then(|| matches.get(palette.selected).map(|(i, _)| *i))
-        .flatten();
+    let mut chosen = None;
     let id = egui::Id::unique(("weave-text-palette", app.id));
-    let width = 560.0_f32.min(ctx.content_rect().width() - 32.0);
+    let width = (ctx.content_rect().width() - 32.0).clamp(1.0, 560.0);
     let area = egui::Modal::default_area(id)
         .anchor(egui::Align2::CENTER_TOP, vec2(0.0, 72.0))
         .default_width(width);
@@ -366,43 +382,62 @@ pub fn show(app: &mut TextApp, ctx: &egui::Context) {
             if std::mem::take(&mut palette.focus) || !edit.has_focus() {
                 edit.request_focus();
             }
-            if edit.changed() {
+            ui.add_space(6.0);
+            if palette.items.is_none() {
+                sidebar::loading(app, ui);
+                return;
+            }
+            // Text input and Enter can arrive together. Always choose from
+            // this frame's filtered list, including when pasting a file name.
+            let changed = palette.filtered.as_ref() != Some(&palette.query);
+            if changed {
+                palette.matches = filter(items, &palette.query);
+                palette.filtered = Some(palette.query.clone());
                 palette.selected = 0;
             }
-            ui.add_space(6.0);
+            let matches = &palette.matches;
             if matches.is_empty() {
                 ui.add_space(4.0);
                 ui.weak(empty);
                 ui.add_space(4.0);
                 return;
             }
+            if down {
+                palette.selected = (palette.selected + 1) % matches.len();
+            }
+            if up {
+                palette.selected = (palette.selected + matches.len() - 1) % matches.len();
+            }
+            if enter {
+                chosen = Some(matches[palette.selected].0);
+            }
+            ui.spacing_mut().item_spacing.y = 0.0;
             egui::ScrollArea::vertical()
                 .max_height(360.0)
                 .auto_shrink([false, true])
-                .show(ui, |ui| {
-                    ui.spacing_mut().item_spacing.y = 0.0;
-                    for (row, (index, positions)) in matches.iter().enumerate().take(200) {
-                        let item = &items[*index];
+                .show_rows(ui, ROW_HEIGHT, matches.len(), |ui, visible| {
+                    if up || down || changed {
+                        let offset = (palette.selected as f32 - visible.start as f32) * ROW_HEIGHT;
+                        let target = egui::Rect::from_min_size(
+                            ui.max_rect().min + vec2(0.0, offset),
+                            vec2(ui.available_width(), ROW_HEIGHT),
+                        );
+                        ui.scroll_to_rect(target, None);
+                    }
+                    for row in visible {
+                        let (index, positions) = &matches[row];
                         let selected = row == palette.selected;
-                        if item_row(ui, item, positions, selected, &visuals).clicked() {
+                        if item_row(ui, &items[*index], positions, selected, &visuals).clicked() {
                             chosen = Some(*index);
-                        }
-                        if selected && (up || down) {
-                            ui.scroll_to_rect(
-                                ui.min_rect().with_min_y(ui.cursor().top() - 30.0),
-                                None,
-                            );
                         }
                     }
                 });
         });
     if escape || response.should_close() {
-        app.palette = None;
         app.focus_text = true;
         return;
     }
     if let Some(index) = chosen {
-        app.palette = None;
         app.focus_text = true;
         match items[index].action.clone() {
             Action::Command(id, params) => {
@@ -417,8 +452,12 @@ pub fn show(app: &mut TextApp, ctx: &egui::Context) {
                 }
             }
         }
+    } else {
+        app.palette = Some(palette);
     }
 }
+
+const ROW_HEIGHT: f32 = 30.0;
 
 fn item_row(
     ui: &mut Ui,
@@ -427,7 +466,8 @@ fn item_row(
     selected: bool,
     visuals: &egui::Visuals,
 ) -> egui::Response {
-    let (rect, response) = ui.allocate_exact_size(vec2(ui.available_width(), 30.0), Sense::click());
+    let (rect, response) =
+        ui.allocate_exact_size(vec2(ui.available_width(), ROW_HEIGHT), Sense::click());
     if selected {
         ui.painter()
             .rect_filled(rect, 6, visuals.selection.bg_fill.gamma_multiply(0.3));
@@ -441,7 +481,7 @@ fn item_row(
     let mut strong = normal.clone();
     strong.color = visuals.hyperlink_color;
     for (index, ch) in item.label.chars().enumerate() {
-        let format = if positions.contains(&index) {
+        let format = if positions.binary_search(&index).is_ok() {
             strong.clone()
         } else {
             normal.clone()
@@ -471,6 +511,89 @@ fn item_row(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn frame(ctx: &egui::Context, app: &mut TextApp, events: Vec<egui::Event>) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                vec2(900.0, 640.0),
+            )),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| app.hosted_ui(ui))
+    }
+
+    fn press(key: Key) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::NONE,
+        }
+    }
+
+    #[test]
+    fn submitting_the_query_on_the_same_frame_uses_the_new_results() {
+        let mut app = TextApp::from_bytes(Kind::Markdown, "test.md", b"keep me").unwrap();
+        let ctx = egui::Context::default();
+        frame(&ctx, &mut app, vec![]).drop_without_applying_deltas();
+        app.select(crate::edit::Selection::new(0, 4));
+        open(&mut app, Mode::Commands);
+        for _ in 0..3 {
+            frame(&ctx, &mut app, vec![]).drop_without_applying_deltas();
+        }
+        frame(
+            &ctx,
+            &mut app,
+            vec![egui::Event::Text("bold".into()), press(Key::Enter)],
+        )
+        .drop_without_applying_deltas();
+        assert_eq!(app.text(), "**keep** me");
+        assert!(app.palette.is_none());
+        assert!(app.host_commands.is_empty());
+    }
+
+    #[test]
+    fn keyboard_can_see_and_open_a_file_past_the_first_two_hundred() {
+        let mut app = TextApp::new(Kind::PlainText);
+        let ctx = egui::Context::default();
+        let mut palette = Palette::new(Mode::Files);
+        palette.items = Some(
+            (0..350)
+                .map(|i| {
+                    let label = format!("file-{i:03}.txt");
+                    Item {
+                        action: Action::Open(PathBuf::from(&label)),
+                        label,
+                        alias: String::new(),
+                        detail: String::new(),
+                    }
+                })
+                .collect(),
+        );
+        app.palette = Some(palette);
+        for _ in 0..3 {
+            frame(&ctx, &mut app, vec![]).drop_without_applying_deltas();
+        }
+        frame(&ctx, &mut app, vec![press(Key::ArrowUp)]).drop_without_applying_deltas();
+        for _ in 0..40 {
+            frame(&ctx, &mut app, vec![]).drop_without_applying_deltas();
+        }
+        let output = frame(&ctx, &mut app, vec![]);
+        assert!(output.shapes.iter().any(
+            |s| matches!(&s.shape, egui::Shape::Text(t) if t.galley.job.text == "file-349.txt")
+        ));
+        output.drop_without_applying_deltas();
+        frame(&ctx, &mut app, vec![press(Key::Enter)]).drop_without_applying_deltas();
+        assert_eq!(
+            app.take_host_commands(),
+            [("file.open".into(), json!({"path": "file-349.txt"}))]
+        );
+        assert!(app.text().is_empty());
+    }
 
     #[test]
     fn fuzzy_prefers_word_starts_and_runs() {

@@ -436,7 +436,11 @@ fn table_cells(text: &str, range: Range<usize>) -> Option<Vec<Range<usize>>> {
     }
     let mut start = 0;
     let mut cells = Vec::new();
-    for end in boundaries.iter().copied().chain(std::iter::once(body.len())) {
+    for end in boundaries
+        .iter()
+        .copied()
+        .chain(std::iter::once(body.len()))
+    {
         let cell = &body[start..end];
         let left = start + cell.len() - cell.trim_start().len();
         let right = left + cell.trim().len();
@@ -446,7 +450,10 @@ fn table_cells(text: &str, range: Range<usize>) -> Option<Vec<Range<usize>>> {
     if body[..boundaries[0]].trim().is_empty() {
         cells.remove(0);
     }
-    if body[boundaries[boundaries.len() - 1] + 1..].trim().is_empty() {
+    if body[boundaries[boundaries.len() - 1] + 1..]
+        .trim()
+        .is_empty()
+    {
         cells.pop();
     }
     (!cells.is_empty()).then_some(cells)
@@ -456,7 +463,9 @@ fn tables(text: &str, lines: &[Line], flags: &[u32]) -> Vec<Table> {
     let eligible = |line: &Line| {
         !line.code
             && line.heading == 0
-            && !flags[line.range.clone()].iter().any(|f| f & flag::QUOTE != 0)
+            && !flags[line.range.clone()]
+                .iter()
+                .any(|f| f & flag::QUOTE != 0)
     };
     let mut tables = Vec::new();
     let mut index = 0;

@@ -8,10 +8,14 @@
 
 pub mod edit;
 pub mod file;
+mod history;
 mod i18n;
+mod index;
 pub mod layout;
 pub mod markdown;
 pub mod palette;
+mod paragraphs;
+mod search;
 pub mod sidebar;
 pub mod syntax;
 mod tables;
@@ -62,10 +66,21 @@ struct Find {
     goto: Option<String>,
 }
 
+#[derive(Default)]
+struct Saved {
+    text: String,
+    format: Format,
+    /// A normalized String cannot reproduce mixed LF and CRLF or every legacy
+    /// byte sequence. Keep the original only for such inputs.
+    verbatim: Option<Vec<u8>>,
+    text_changed: bool,
+    restored: bool,
+}
+
 pub struct TextApp {
     pub kind: Kind,
     text: String,
-    saved: String,
+    saved: Saved,
     format: Format,
     path: Option<PathBuf>,
     language: &'static Language,
@@ -95,9 +110,12 @@ pub struct TextApp {
     focus_text: bool,
     /// Bumped on every change, to key caches.
     generation: u64,
+    lines: std::cell::OnceCell<index::LineIndex>,
+    /// A command can position the caret before the first UI pass.
+    pending_selection: Option<Selection>,
     /// Undo history of the text. The editor keeps its own (rather than the text widget's) so
     /// the host's undo works without a window, and every edit path shares one history.
-    undoer: egui::util::undoer::Undoer<String>,
+    history: history::History,
     cache: ui::Cache,
 }
 
@@ -113,15 +131,11 @@ impl TextApp {
         Self {
             kind,
             text: String::new(),
-            saved: String::new(),
+            saved: Saved::default(),
             format: Format::default(),
             path: None,
             language,
-            indent: if kind == Kind::Markdown {
-                "    ".into()
-            } else {
-                "    ".into()
-            },
+            indent: "    ".into(),
             zh: true,
             view: View::Live,
             wrap: kind == Kind::Markdown,
@@ -144,14 +158,16 @@ impl TextApp {
             scroll_to: None,
             focus_text: true,
             generation: 0,
-            undoer: Default::default(),
+            lines: Default::default(),
+            pending_selection: None,
+            history: Default::default(),
             cache: ui::Cache::default(),
         }
     }
 
     /// A document read from `bytes`; `name` (a file name) picks the language.
     pub fn from_bytes(kind: Kind, name: &str, bytes: &[u8]) -> Result<Self, String> {
-        let (text, format) = file::decode(bytes)?;
+        let (text, format, verbatim) = file::decode_source(bytes)?;
         let mut app = Self::new(kind);
         if kind == Kind::PlainText {
             app.language = Language::for_path(name);
@@ -159,8 +175,12 @@ impl TextApp {
             app.wrap = app.language.is_plain();
         }
         app.indent = edit::detect_indent(&text);
-        app.saved = text.clone();
-        app.undoer.add_undo(&text);
+        app.saved = Saved {
+            text: text.clone(),
+            format,
+            verbatim: verbatim.then(|| bytes.to_vec()),
+            ..Default::default()
+        };
         app.text = text;
         app.format = format;
         if app.text.len() > ui::HIGHLIGHT_LIMIT {
@@ -170,8 +190,8 @@ impl TextApp {
     }
 
     pub fn open(kind: Kind, path: &Path) -> Result<Self, String> {
-        let bytes =
-            std::fs::read(path).map_err(|error| format!("无法打开 {}:{error}", path.display()))?;
+        let bytes = file::read_bounded(path, file::MAX_BYTES)
+            .map_err(|error| format!("无法打开 {}:{error}", path.display()))?;
         let name = path
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
@@ -191,6 +211,9 @@ impl TextApp {
 
     /// The file this document belongs to; also picks the language of a restored copy.
     pub fn set_path(&mut self, path: Option<PathBuf>) {
+        if self.path != path {
+            self.sidebar.reset_folder();
+        }
         if self.kind == Kind::PlainText
             && let Some(name) = path.as_deref().and_then(Path::file_name)
         {
@@ -213,7 +236,7 @@ impl TextApp {
 
     /// Put the caret at the start of zero-based `line` and scroll it into view.
     pub fn jump_to_line(&mut self, line: usize) {
-        let at = edit::offset_of_line(&self.text, line + 1);
+        let at = self.lines().line_start(&self.text, line);
         self.select(Selection::caret(at));
         self.focus_text = true;
     }
@@ -225,7 +248,7 @@ impl TextApp {
 
     /// Mark the document as changed since it was saved (a restored copy).
     pub fn mark_unsaved(&mut self) {
-        self.saved = String::from("\u{0}unsaved");
+        self.saved.restored = true;
     }
 
     pub fn language(&self) -> &'static Language {
@@ -247,19 +270,54 @@ impl TextApp {
 
     /// The bytes [`Self::save`] would write.
     pub fn bytes(&self) -> Result<Vec<u8>, String> {
+        if let Some(bytes) = self.original_bytes() {
+            return Ok(bytes.to_vec());
+        }
         file::encode(&self.text, self.format)
+    }
+
+    fn original_bytes(&self) -> Option<&[u8]> {
+        if self.saved.text_changed || self.format != self.saved.format {
+            return None;
+        }
+        self.saved.verbatim.as_deref()
+    }
+
+    /// Capture an immutable revision now and encode it on the recovery worker.
+    /// A draft can contain characters that cannot yet be saved to its original
+    /// encoding. Protect them using UTF-8 only for the recovery copy.
+    pub fn recovery_snapshot(&self) -> Box<dyn FnOnce() -> Result<Vec<u8>, String> + Send> {
+        if let Some(bytes) = self.original_bytes() {
+            let bytes = bytes.to_vec();
+            return Box::new(move || Ok(bytes));
+        }
+        let text = self.text.clone();
+        let format = self.format;
+        Box::new(move || file::encode_draft(text, format))
     }
 
     pub fn save(&mut self, path: &Path) -> Result<(), String> {
         let bytes = self.bytes()?;
         file::write_atomically(path, &bytes)?;
-        self.saved = self.text.clone();
+        if self.saved.text_changed || self.format != self.saved.format {
+            self.saved.text.clone_from(&self.text);
+            self.saved.format = self.format;
+            self.saved.verbatim = None;
+            self.saved.text_changed = false;
+        }
+        self.saved.restored = false;
+        self.history.finish_typing();
         self.set_path(Some(path.to_path_buf()));
         Ok(())
     }
 
     pub fn dirty(&self) -> bool {
-        self.text != self.saved
+        self.saved.restored || self.saved.text_changed || self.format != self.saved.format
+    }
+
+    /// A revision of the text, for the HTML design view's parse and layout caches.
+    pub fn generation(&self) -> u64 {
+        self.generation
     }
 
     pub fn take_host_commands(&mut self) -> Vec<(String, Value)> {
@@ -276,6 +334,9 @@ impl TextApp {
 
     /// The current selection, as byte offsets.
     pub fn selection(&self) -> Selection {
+        if let Some(selection) = self.pending_selection {
+            return selection;
+        }
         let Some(ctx) = &self.ctx else {
             return Selection::caret(0);
         };
@@ -283,17 +344,21 @@ impl TextApp {
             egui::TextEdit::load_state(ctx, self.text_id()).and_then(|s| s.cursor.char_range());
         match range {
             Some(range) => Selection::new(
-                byte_of_char(&self.text, range.secondary.index.0),
-                byte_of_char(&self.text, range.primary.index.0),
+                self.lines().byte_at(&self.text, range.secondary.index.0),
+                self.lines().byte_at(&self.text, range.primary.index.0),
             ),
             None => Selection::caret(0),
         }
     }
 
+    fn lines(&self) -> &index::LineIndex {
+        self.lines.get_or_init(|| index::LineIndex::new(&self.text))
+    }
+
     fn char_range(&self, selection: Selection) -> CCursorRange {
         CCursorRange {
-            primary: CCursor::new(char_of_byte(&self.text, selection.head)),
-            secondary: CCursor::new(char_of_byte(&self.text, selection.anchor)),
+            primary: CCursor::new(self.lines().char_at(&self.text, selection.head)),
+            secondary: CCursor::new(self.lines().char_at(&self.text, selection.anchor)),
             h_pos: None,
         }
     }
@@ -304,17 +369,22 @@ impl TextApp {
     }
 
     fn set_cursor(&mut self, selection: Selection) {
+        let selection = Selection::new(
+            self.text.floor_char_boundary(selection.anchor),
+            self.text.floor_char_boundary(selection.head),
+        );
         if let Some(ctx) = self.ctx.clone() {
             let mut state = egui::TextEdit::load_state(&ctx, self.text_id()).unwrap_or_default();
             state
                 .cursor
                 .set_char_range(Some(self.char_range(selection)));
             state.store(&ctx, self.text_id());
+        } else {
+            self.pending_selection = Some(selection);
         }
         self.scroll_to = Some(selection.head);
     }
 
-    /// Apply an edit as one undo step.
     /// Apply `edit` if there is one; a command with nothing to change does nothing.
     fn apply_some(&mut self, edit: Option<Edit>) {
         if let Some(edit) = edit {
@@ -322,62 +392,46 @@ impl TextApp {
         }
     }
 
+    /// Apply an edit as one undo step.
     pub fn apply(&mut self, edit: Edit) {
-        self.undoer.add_undo(&self.text);
-        edit.apply(&mut self.text);
-        self.undoer.add_undo(&self.text);
-        self.set_cursor(edit.selection);
+        self.apply_edit(edit, None);
         self.focus_text = true;
-        self.changed();
     }
 
-    /// Apply an edit made by typing: a burst of these is one undo step, like typing in the
-    /// text view.
+    /// A burst of typing is one undo step, including in the HTML design view.
     pub fn apply_typing(&mut self, edit: Edit, time: f64) {
-        edit.apply(&mut self.text);
-        self.typed(time);
+        self.apply_edit(edit, Some(time));
+    }
+
+    fn apply_edit(&mut self, edit: Edit, time: Option<f64>) {
+        if self
+            .history
+            .replace(&mut self.text, edit.range, edit.text, time)
+        {
+            self.changed();
+        }
         self.set_cursor(edit.selection);
-        self.changed();
     }
 
     fn changed(&mut self) {
+        self.lines.take();
+        self.sidebar.text_changed();
         self.generation = self.generation.wrapping_add(1);
-    }
-
-    /// Record typing in the undo history; the history groups a burst of typing into one step.
-    fn typed(&mut self, time: f64) {
-        self.undoer.feed_state(time, &self.text);
+        // This also detects editing back to the saved contents without using Undo.
+        self.saved.text_changed = self.text != self.saved.text;
     }
 
     fn undo(&mut self, redo: bool) -> bool {
-        // Typing still in flux becomes its own step first.
-        if !redo {
-            self.undoer.add_undo(&self.text);
-        }
-        let restored = if redo {
-            self.undoer.redo(&self.text)
-        } else {
-            self.undoer.undo(&self.text)
-        }
-        .cloned();
-        let Some(text) = restored else {
+        let Some(caret) = self.history.restore(&mut self.text, redo) else {
             return false;
         };
-        // Put the caret at the end of what changed.
-        let prefix = common_prefix(&self.text, &text);
-        let suffix = common_suffix(&self.text[prefix..], &text[prefix..]);
-        let caret = text.len() - suffix;
-        self.text = text;
-        self.set_cursor(Selection::caret(caret.max(prefix)));
         self.changed();
+        self.set_cursor(Selection::caret(caret));
         true
     }
 
     fn undo_redo_available(&self) -> (bool, bool) {
-        (
-            self.undoer.has_undo(&self.text),
-            self.undoer.has_redo(&self.text),
-        )
+        self.history.available()
     }
 
     fn markdown(&self) -> bool {
@@ -388,10 +442,10 @@ impl TextApp {
     pub fn command(&mut self, id: &str, params: Value) -> Result<Value, String> {
         self.notice = None;
         let selection = self.selection();
-        let text = self.text.clone();
+        let text = self.text.as_str();
         let markdown = self.markdown();
         let wrap = |app: &mut Self, before: &str, after: &str| {
-            app.apply(edit::toggle_wrap(&text, selection, before, after));
+            app.apply(edit::toggle_wrap(&app.text, selection, before, after));
         };
         match id {
             "edit.undo" => {
@@ -418,16 +472,15 @@ impl TextApp {
             "edit.findNext" | "edit.findPrevious" => self.find_step(id == "edit.findNext"),
             "edit.goToLine" => {
                 if let Some(line) = params.get("line").and_then(Value::as_u64) {
-                    let at = edit::offset_of_line(&self.text, line as usize);
-                    self.select(Selection::caret(at));
+                    self.jump_to_line(line.saturating_sub(1) as usize);
                 } else {
                     self.find.open = true;
                     self.find.goto = Some(String::new());
                     self.find.focus = true;
                 }
             }
-            "edit.indent" => self.apply(edit::indent(&text, selection, &self.indent.clone())),
-            "edit.outdent" => self.apply(edit::outdent(&text, selection, &self.indent.clone())),
+            "edit.indent" => self.apply(edit::indent(text, selection, &self.indent)),
+            "edit.outdent" => self.apply(edit::outdent(text, selection, &self.indent)),
             "edit.toggleComment" => {
                 let marker = if markdown {
                     Some("<!--")
@@ -436,27 +489,27 @@ impl TextApp {
                 };
                 match marker {
                     Some("<!--") => wrap(self, "<!-- ", " -->"),
-                    Some(marker) => self.apply(edit::toggle_comment(&text, selection, marker)),
+                    Some(marker) => self.apply(edit::toggle_comment(text, selection, marker)),
                     None => return Err(self.tr("此语言没有行注释").into()),
                 }
             }
             "edit.moveLineUp" | "edit.moveLineDown" => {
                 if let Some(edit) = edit::move_lines(
-                    &text,
+                    text,
                     selection,
                     if id == "edit.moveLineUp" { -1 } else { 1 },
                 ) {
                     self.apply(edit);
                 }
             }
-            "edit.duplicateLine" => self.apply(edit::duplicate_lines(&text, selection)),
-            "edit.deleteLine" => self.apply(edit::delete_lines(&text, selection)),
+            "edit.duplicateLine" => self.apply(edit::duplicate_lines(text, selection)),
+            "edit.deleteLine" => self.apply(edit::delete_lines(text, selection)),
             "format.bold" => wrap(self, "**", "**"),
             "format.italic" => wrap(self, "*", "*"),
             "format.strike" => wrap(self, "~~", "~~"),
             "format.highlight" => wrap(self, "==", "=="),
             "format.code" => wrap(self, "`", "`"),
-            "format.link" => self.apply(edit::insert_link(&text, selection)),
+            "format.link" => self.apply(edit::insert_link(text, selection)),
             "format.wikilink" => wrap(self, "[[", "]]"),
             "format.heading" => {
                 let level = params
@@ -469,21 +522,21 @@ impl TextApp {
                 } else {
                     edit::Block::Heading(level)
                 };
-                self.apply(edit::set_block(&text, selection, block));
+                self.apply(edit::set_block(text, selection, block));
             }
             "format.paragraph" => {
-                self.apply(edit::set_block(&text, selection, edit::Block::Paragraph))
+                self.apply(edit::set_block(text, selection, edit::Block::Paragraph))
             }
-            "format.bullet" => self.apply(edit::set_block(&text, selection, edit::Block::Bullet)),
+            "format.bullet" => self.apply(edit::set_block(text, selection, edit::Block::Bullet)),
             "format.numbered" => {
-                self.apply(edit::set_block(&text, selection, edit::Block::Numbered))
+                self.apply(edit::set_block(text, selection, edit::Block::Numbered))
             }
-            "format.task" => self.apply(edit::set_block(&text, selection, edit::Block::Task)),
-            "format.quote" => self.apply(edit::set_block(&text, selection, edit::Block::Quote)),
+            "format.task" => self.apply(edit::set_block(text, selection, edit::Block::Task)),
+            "format.quote" => self.apply(edit::set_block(text, selection, edit::Block::Quote)),
             "insert.codeBlock" => {
                 let range = selection.range();
                 let inner = &text[range.clone()];
-                let lead = if edit::line_start(&text, range.start) == range.start {
+                let lead = if edit::line_start(text, range.start) == range.start {
                     ""
                 } else {
                     "\n"
@@ -505,7 +558,7 @@ impl TextApp {
             }
             "insert.table" => {
                 let range = selection.range();
-                let lead = if edit::line_start(&text, range.start) == range.start {
+                let lead = if edit::line_start(text, range.start) == range.start {
                     ""
                 } else {
                     "\n"
@@ -521,7 +574,7 @@ impl TextApp {
             }
             "insert.rule" => {
                 let range = selection.range();
-                let lead = if edit::line_start(&text, range.start) == range.start {
+                let lead = if edit::line_start(text, range.start) == range.start {
                     ""
                 } else {
                     "\n"
@@ -538,7 +591,7 @@ impl TextApp {
                 let indent = (id == "format.json")
                     .then_some(self.indent.as_str())
                     .map(str::to_owned);
-                let formatted = edit::format_json(&text, indent.as_deref())?;
+                let formatted = edit::format_json(text, indent.as_deref())?;
                 self.apply(Edit {
                     range: 0..text.len(),
                     text: formatted,
@@ -600,23 +653,21 @@ impl TextApp {
             }
             "edit.sortLines" => {
                 let descending = params.get("descending").and_then(Value::as_bool) == Some(true);
-                self.apply_some(tools::sort_lines(&text, selection, descending));
+                self.apply_some(tools::sort_lines(text, selection, descending));
             }
-            "edit.uniqueLines" => self.apply_some(tools::unique_lines(&text, selection)),
-            "edit.reverseLines" => self.apply_some(tools::reverse_lines(&text, selection)),
-            "edit.joinLines" => self.apply_some(tools::join_lines(&text, selection)),
+            "edit.uniqueLines" => self.apply_some(tools::unique_lines(text, selection)),
+            "edit.reverseLines" => self.apply_some(tools::reverse_lines(text, selection)),
+            "edit.joinLines" => self.apply_some(tools::join_lines(text, selection)),
             "edit.upperCase" => {
-                self.apply_some(tools::change_case(&text, selection, tools::Case::Upper))
+                self.apply_some(tools::change_case(text, selection, tools::Case::Upper))
             }
             "edit.lowerCase" => {
-                self.apply_some(tools::change_case(&text, selection, tools::Case::Lower))
+                self.apply_some(tools::change_case(text, selection, tools::Case::Lower))
             }
             "edit.titleCase" => {
-                self.apply_some(tools::change_case(&text, selection, tools::Case::Title))
+                self.apply_some(tools::change_case(text, selection, tools::Case::Title))
             }
-            "edit.trimTrailing" => {
-                self.apply_some(tools::trim_trailing(&text, selection, markdown))
-            }
+            "edit.trimTrailing" => self.apply_some(tools::trim_trailing(text, selection, markdown)),
             "edit.indentToSpaces" | "edit.indentToTabs" => {
                 let width = if self.indent == "\t" {
                     4
@@ -624,24 +675,24 @@ impl TextApp {
                     self.indent.len().max(1)
                 };
                 let to_tabs = id == "edit.indentToTabs";
-                self.apply_some(tools::convert_indent(&text, selection, to_tabs, width));
+                self.apply_some(tools::convert_indent(text, selection, to_tabs, width));
                 self.indent = if to_tabs {
                     "\t".into()
                 } else {
                     " ".repeat(width)
                 };
             }
-            "insert.footnote" => self.apply(tools::insert_footnote(&text, selection)),
+            "insert.footnote" => self.apply(tools::insert_footnote(text, selection)),
             "insert.callout" => {
                 let kind = params.get("kind").and_then(Value::as_str).unwrap_or("note");
                 let title = params.get("title").and_then(Value::as_str).unwrap_or("");
-                self.apply(tools::insert_callout(&text, selection, kind, title));
+                self.apply(tools::insert_callout(text, selection, kind, title));
             }
-            "insert.math" => self.apply(edit::toggle_wrap(&text, selection, "$", "$")),
-            "insert.mathBlock" => self.apply(tools::insert_math_block(&text, selection)),
+            "insert.math" => self.apply(edit::toggle_wrap(text, selection, "$", "$")),
+            "insert.mathBlock" => self.apply(tools::insert_math_block(text, selection)),
             "insert.image" => {
                 let placeholder = self.tr("图片路径");
-                self.apply(tools::insert_image(&text, selection, placeholder));
+                self.apply(tools::insert_image(text, selection, placeholder));
             }
             "insert.date" | "insert.time" | "insert.dateTime" => {
                 let now = chrono::Local::now();
@@ -667,7 +718,7 @@ impl TextApp {
                     .map(|s| s.to_string_lossy().into_owned())
                     .unwrap_or_default();
                 let date = chrono::Local::now().format("%Y-%m-%d").to_string();
-                let edit = tools::properties(&text, &title, &date);
+                let edit = tools::properties(text, &title, &date);
                 if edit.text.is_empty() {
                     self.select(edit.selection);
                 } else {
@@ -707,31 +758,26 @@ impl TextApp {
                     Some("crlf") => file::LineEnding::CrLf,
                     _ => file::LineEnding::Lf,
                 };
-                // A format change is a change to save.
-                self.saved.push('\u{0}');
             }
             "file.encoding" => {
                 let previous = self.format;
-                self.format.encoding = match params.get("value").and_then(Value::as_str) {
-                    Some("utf-16le") => file::TextEncoding::Utf16Le,
-                    Some("utf-16be") => file::TextEncoding::Utf16Be,
-                    Some(label) if !label.eq_ignore_ascii_case("utf-8") => {
-                        file::TextEncoding::Legacy(
-                            encoding_rs::Encoding::for_label(label.as_bytes())
-                                .ok_or(self.tr("不支持此编码"))?,
-                        )
-                    }
-                    _ => file::TextEncoding::Utf8,
-                };
+                let label = params
+                    .get("value")
+                    .and_then(Value::as_str)
+                    .unwrap_or("utf-8");
+                self.format.encoding =
+                    file::TextEncoding::from_label(label).ok_or(self.tr("不支持此编码"))?;
                 self.format.bom = matches!(
                     self.format.encoding,
                     file::TextEncoding::Utf16Le | file::TextEncoding::Utf16Be
-                ) || params.get("bom").and_then(Value::as_bool).unwrap_or(false);
-                if let Err(error) = self.bytes() {
+                ) || (self.format.encoding == file::TextEncoding::Utf8
+                    && params.get("bom").and_then(Value::as_bool).unwrap_or(false));
+                if matches!(self.format.encoding, file::TextEncoding::Legacy(_))
+                    && let Err(error) = file::encode(&self.text, self.format)
+                {
                     self.format = previous;
                     return Err(error);
                 }
-                self.saved.push('\u{0}');
             }
             "language.set" => {
                 let name = params.get("value").and_then(Value::as_str).unwrap_or("");
@@ -752,94 +798,126 @@ impl TextApp {
             return;
         }
         let selection = self.selection().range();
-        // A fresh caret (search as you type) may sit on a match: that match comes first.
+        // The matches are ordered and non-overlapping. A fresh caret on a
+        // match selects it, while a selected match advances to the next one.
+        let matches = &self.find.matches;
         let index = if forward {
-            self.find
-                .matches
-                .iter()
-                .position(|m| {
-                    m.start >= selection.end || (m.start >= selection.start && selection.is_empty())
-                })
-                .unwrap_or(0)
+            matches.partition_point(|m| m.start < selection.end) % matches.len()
         } else {
-            self.find
-                .matches
-                .iter()
-                .rposition(|m| m.end <= selection.start)
-                .unwrap_or(self.find.matches.len() - 1)
+            matches
+                .partition_point(|m| m.end <= selection.start)
+                .checked_sub(1)
+                .unwrap_or(matches.len() - 1)
         };
         self.find.current = Some(index);
-        let m = self.find.matches[index].clone();
+        let m = &matches[index];
         self.select(Selection::new(m.start, m.end));
     }
 
     fn refresh_matches(&mut self) {
-        let key = (
-            self.generation,
-            self.find.query.clone(),
-            self.find.match_case,
-            self.find.whole_word,
-        );
-        if self.find.searched.as_ref() != Some(&key) {
-            self.find.matches = edit::find_all(
-                &self.text,
-                &self.find.query,
-                self.find.match_case,
-                self.find.whole_word,
-            );
-            self.find.current = None;
-            self.find.searched = Some(key);
+        let find = &mut self.find;
+        if find
+            .searched
+            .as_ref()
+            .is_some_and(|(generation, query, case, word)| {
+                *generation == self.generation
+                    && query == &find.query
+                    && *case == find.match_case
+                    && *word == find.whole_word
+            })
+        {
+            return;
         }
+        find.matches = edit::find_all(&self.text, &find.query, find.match_case, find.whole_word);
+        find.current = None;
+        find.searched = Some((
+            self.generation,
+            find.query.clone(),
+            find.match_case,
+            find.whole_word,
+        ));
     }
 
     fn replace_current(&mut self) {
         self.refresh_matches();
         let selection = self.selection().range();
-        if let Some(m) = self.find.matches.iter().find(|m| **m == selection).cloned() {
+        let matches = &self.find.matches;
+        if let Ok(index) = matches.binary_search_by_key(&selection.start, |m| m.start)
+            && matches[index] == selection
+        {
             let replacement = self.find.replacement.clone();
-            let end = m.start + replacement.len();
+            let end = selection.start + replacement.len();
             self.apply(Edit {
-                range: m,
+                range: selection,
                 text: replacement,
                 selection: Selection::caret(end),
             });
-            self.refresh_matches();
         }
         self.find_step(true);
     }
 
-    fn replace_all(&mut self) -> usize {
+    fn replace_all(&mut self) -> Result<usize, String> {
         self.refresh_matches();
-        let matches = self.find.matches.clone();
-        if matches.is_empty() {
-            return 0;
+        if self.find.matches.is_empty() {
+            return Ok(0);
         }
         let mut out = String::with_capacity(self.text.len());
         let mut at = 0;
-        for m in &matches {
-            out.push_str(&self.text[at..m.start]);
+        let mut count = 0;
+        let mut too_large = false;
+        let limit = file::MAX_BYTES.max(self.text.len());
+        let mut replace = |m: std::ops::Range<usize>| {
+            let unchanged = &self.text[at..m.start];
+            if out.len() + unchanged.len() + self.find.replacement.len() > limit {
+                too_large = true;
+                return false;
+            }
+            out.push_str(unchanged);
             out.push_str(&self.find.replacement);
+            count += 1;
             at = m.end;
+            true
+        };
+        if self.find.matches.len() == search::MATCH_LIMIT {
+            // The highlight list may be truncated. Stream the complete document,
+            // still committing just one undoable edit.
+            search::Matcher::new(&self.find.query, self.find.match_case, self.find.whole_word)
+                .visit(&self.text, replace);
+        } else {
+            for m in &self.find.matches {
+                if !replace(m.clone()) {
+                    break;
+                }
+            }
+        }
+        if too_large || out.len() + self.text.len() - at > limit {
+            return Err(self.tr("替换结果过大，未修改文档").into());
         }
         out.push_str(&self.text[at..]);
-        let len = self.text.len();
         self.apply(Edit {
-            range: 0..len,
+            range: 0..self.text.len(),
             text: out,
             selection: Selection::caret(0),
         });
-        matches.len()
+        Ok(count)
     }
 
     // ---- The host's editor contract -------------------------------------------------------
 
-    pub fn hosted_logic(&mut self, ctx: &egui::Context) {
+    fn bind_context(&mut self, ctx: &egui::Context) {
         self.ctx = Some(ctx.clone());
+        if let Some(selection) = self.pending_selection.take() {
+            self.set_cursor(selection);
+        }
+    }
+
+    pub fn hosted_logic(&mut self, ctx: &egui::Context) {
+        self.bind_context(ctx);
         ui::ensure_fonts(ctx);
     }
 
     pub fn hosted_ui(&mut self, ui: &mut egui::Ui) {
-        self.ctx = Some(ui.ctx().clone());
+        self.bind_context(ui.ctx());
         ui::show(self, ui);
     }
 
@@ -860,6 +938,8 @@ impl TextApp {
     }
 
     pub fn hosted_deactivate(&mut self, ctx: &egui::Context) -> Result<(), String> {
+        self.cache.release_layout();
+        self.sidebar.reset_folder();
         ctx.memory_mut(|memory| {
             if memory.has_focus(self.text_id()) {
                 memory.surrender_focus(self.text_id());
@@ -908,27 +988,6 @@ impl weave_ribbon::HostedRibbon for TextApp {
     }
 }
 
-fn common_prefix(a: &str, b: &str) -> usize {
-    let mut n = a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count();
-    while !a.is_char_boundary(n) || !b.is_char_boundary(n) {
-        n -= 1;
-    }
-    n
-}
-
-fn common_suffix(a: &str, b: &str) -> usize {
-    let mut n = a
-        .bytes()
-        .rev()
-        .zip(b.bytes().rev())
-        .take_while(|(x, y)| x == y)
-        .count();
-    while !a.is_char_boundary(a.len() - n) || !b.is_char_boundary(b.len() - n) {
-        n -= 1;
-    }
-    n
-}
-
 /// Byte offset of the `index`-th character (clamped to the end).
 pub fn byte_of_char(text: &str, index: usize) -> usize {
     text.char_indices()
@@ -938,11 +997,7 @@ pub fn byte_of_char(text: &str, index: usize) -> usize {
 
 /// Character index of byte offset `at`.
 pub fn char_of_byte(text: &str, at: usize) -> usize {
-    let mut at = at.min(text.len());
-    while !text.is_char_boundary(at) {
-        at -= 1;
-    }
-    text[..at].chars().count()
+    text[..text.floor_char_boundary(at)].chars().count()
 }
 
 #[cfg(test)]
@@ -963,6 +1018,103 @@ mod tests {
         app.save(&out).unwrap();
         assert_eq!(std::fs::read(&out).unwrap(), bytes);
         assert_eq!(app.path(), Some(out.as_path()));
+    }
+
+    #[test]
+    fn mixed_endings_survive_save_as_undo_and_encoding_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        for encoding in [
+            file::TextEncoding::Utf8,
+            file::TextEncoding::Utf16Be,
+            file::TextEncoding::Utf16Le,
+        ] {
+            let bytes = file::encode(
+                "首行\r\nmiddle\nend\r\n",
+                Format {
+                    encoding,
+                    bom: true,
+                    line_ending: file::LineEnding::Lf,
+                },
+            )
+            .unwrap();
+            let mut app = TextApp::from_bytes(Kind::PlainText, "a.txt", &bytes).unwrap();
+            let out = dir.path().join("saved.txt");
+            assert_eq!(app.text(), "首行\nmiddle\nend\n");
+            app.save(&out).unwrap();
+            assert_eq!(std::fs::read(&out).unwrap(), bytes);
+            app.apply(Edit {
+                range: 0..3,
+                text: "头".into(),
+                selection: Selection::caret(3),
+            });
+            assert!(app.dirty());
+            assert!(app.undo(false));
+            assert!(!app.dirty());
+            assert_eq!(app.bytes().unwrap(), bytes);
+            app.command("file.encoding", json!({"value": "utf8"}))
+                .unwrap();
+            assert!(app.dirty());
+            let label = encoding.label().replace(' ', "");
+            app.command("file.encoding", json!({"value": label, "bom": true}))
+                .unwrap();
+            assert!(!app.dirty());
+            assert_eq!(app.bytes().unwrap(), bytes);
+            app.command("file.lineEnding", json!({"value": "lf"}))
+                .unwrap();
+            assert!(app.dirty());
+            app.save(&out).unwrap();
+            assert!(!app.dirty());
+            let saved = std::fs::read(&out).unwrap();
+            assert_eq!(saved, file::encode(app.text(), app.format()).unwrap());
+            assert_eq!(saved, app.bytes().unwrap());
+        }
+    }
+
+    #[test]
+    fn failed_save_keeps_original_file_and_history() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("original.txt");
+        std::fs::write(&path, "original").unwrap();
+        let permissions = path.metadata().unwrap().permissions();
+        let mut readonly = permissions.clone();
+        readonly.set_readonly(true);
+        std::fs::set_permissions(&path, readonly).unwrap();
+        let mut app = TextApp::open(Kind::PlainText, &path).unwrap();
+        app.apply(Edit {
+            range: 0..8,
+            text: "changed".into(),
+            selection: Selection::caret(7),
+        });
+        assert!(app.save(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"original");
+        std::fs::set_permissions(&path, permissions).unwrap();
+        assert!(app.dirty());
+        assert_eq!(app.text(), "changed");
+        assert!(app.undo(false));
+        assert!(!app.dirty());
+        assert_eq!(app.text(), "original");
+    }
+
+    #[test]
+    fn save_and_recovery_are_explicit_typing_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut app = TextApp::new(Kind::PlainText);
+        app.mark_unsaved();
+        let edit = |at| Edit {
+            range: at..at,
+            text: "a".into(),
+            selection: Selection::caret(at + 1),
+        };
+        app.apply_typing(edit(0), 0.0);
+        assert!(app.undo(false));
+        assert!(app.dirty());
+        app.apply_typing(edit(0), 0.2);
+        app.save(&dir.path().join("a.txt")).unwrap();
+        assert!(!app.dirty());
+        app.apply_typing(edit(1), 0.3);
+        assert!(app.undo(false));
+        assert_eq!(app.text(), "a");
+        assert!(!app.dirty());
     }
 
     #[test]
@@ -1007,12 +1159,26 @@ mod tests {
         app.command("edit.redo", json!({})).unwrap();
         assert_eq!(app.text(), "one two");
         // Typing groups into steps through the same history.
-        app.text.push('!');
-        app.typed(100.0);
-        app.typed(200.0);
+        app.apply_typing(
+            Edit {
+                range: 7..7,
+                text: "!".into(),
+                selection: Selection::caret(8),
+            },
+            100.0,
+        );
+        app.apply_typing(
+            Edit {
+                range: 8..8,
+                text: "?".into(),
+                selection: Selection::caret(9),
+            },
+            100.5,
+        );
         app.command("edit.undo", json!({})).unwrap();
         assert_eq!(app.text(), "one two");
-        assert_eq!(common_suffix("a中b", "x中b"), 4);
+        assert!(app.undo(true));
+        assert_eq!(app.text(), "one two!?");
     }
 
     #[test]
@@ -1020,11 +1186,51 @@ mod tests {
         let mut app = TextApp::from_bytes(Kind::PlainText, "a.txt", b"cat Cat cat").unwrap();
         app.find.query = "cat".into();
         app.find.replacement = "dog".into();
-        assert_eq!(app.replace_all(), 3);
+        assert_eq!(app.replace_all().unwrap(), 3);
         assert_eq!(app.text(), "dog dog dog");
         app.find.match_case = true;
         app.find.query = "Dog".into();
-        assert_eq!(app.replace_all(), 0);
+        assert_eq!(app.replace_all().unwrap(), 0);
+    }
+
+    #[test]
+    fn replace_all_goes_past_the_highlight_limit_as_one_undoable_edit() {
+        let n = search::MATCH_LIMIT + 7;
+        let text = "猫".repeat(n);
+        let mut app = TextApp::from_bytes(Kind::PlainText, "a.txt", text.as_bytes()).unwrap();
+        app.find.query = "猫".into();
+        app.find.replacement = "dog".into();
+        assert_eq!(app.replace_all().unwrap(), n);
+        assert_eq!(app.text(), "dog".repeat(n));
+        assert!(app.undo(false));
+        assert_eq!(app.text(), text);
+        assert!(!app.dirty());
+    }
+
+    #[test]
+    fn recovery_preserves_unencodable_edits_without_changing_the_save_format() {
+        let mut app = TextApp::from_bytes(Kind::PlainText, "note.txt", b"abc\r\n").unwrap();
+        app.command("file.encoding", json!({"value": "windows-1252"}))
+            .unwrap();
+        app.apply(Edit {
+            range: 0..0,
+            text: "中".into(),
+            selection: Selection::caret(3),
+        });
+        let snapshot = app.recovery_snapshot();
+        assert!(app.bytes().is_err());
+        assert!(app.dirty());
+        assert_eq!(
+            app.format.encoding,
+            file::TextEncoding::Legacy(encoding_rs::WINDOWS_1252)
+        );
+        app.undo(false);
+        let bytes = snapshot().unwrap();
+        let (text, format) = file::decode(&bytes).unwrap();
+        assert_eq!(text, "中abc\n");
+        assert_eq!(format.line_ending, file::LineEnding::CrLf);
+        assert_eq!(format.encoding, file::TextEncoding::Utf8);
+        assert_eq!(app.text(), "abc\n");
     }
 
     #[test]

@@ -72,6 +72,9 @@ pub fn tr(zh: bool, text: &str) -> &str {
         "文件较大,已关闭语法高亮" => "Large file: syntax colors are off",
         "找不到 {target}" => "Could not find {target}",
         "按住 ⌘ 点击打开链接" => "⌘-click to open the link",
+        "替换结果过大，未修改文档" => {
+            "The replacement would be too large. No changes were made."
+        }
         "已替换 {count} 处" => "Replaced {count}",
         "编码" => "Encoding",
         "换行符" => "Line endings",
@@ -87,6 +90,10 @@ pub fn tr(zh: bool, text: &str) -> &str {
         "未命名" => "Untitled",
         "文件过多，只列出前 5000 项" => "Too many files; showing the first 5000",
         "在文件夹中搜索" => "Search in folder",
+        "正在读取文件夹…" => "Reading folder…",
+        "读取文件夹失败" => "Could not read folder",
+        "重试" => "Retry",
+        "按回车搜索" => "Press Enter to search",
         "没有结果" => "No results",
         "{files} 个文件中有 {hits} 处结果" => "{hits} results in {files} files",
         "结果过多，只显示前 2000 处" => "Too many results; showing the first 2000",

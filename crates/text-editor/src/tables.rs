@@ -21,7 +21,7 @@ pub(crate) struct Row {
 }
 
 pub(crate) struct Table {
-    range: Range<usize>,
+    pub range: Range<usize>,
     separator: Range<usize>,
     width: f32,
     pub rows: Vec<Row>,
@@ -51,15 +51,23 @@ pub(crate) fn prepare(
         let padding = PADDING.min(width / columns as f32 / 4.0);
         let minimum = (style.size * 4.0).min(width / columns as f32);
         let mut preferred = vec![minimum; columns];
-        let mut jobs = Vec::new();
+        let mut jobs = Vec::with_capacity(source.rows.len());
         for (row_index, row) in source.rows.iter().enumerate() {
-            let mut cells = Vec::new();
+            let mut cells = Vec::with_capacity(row.cells.len());
             for (column, range) in row.cells.iter().enumerate() {
                 let mut cell = LayoutJob {
                     text: job.text[range.clone()].to_owned(),
                     ..Default::default()
                 };
-                for section in &job.sections {
+                // The sections produced by markdown_job follow source order.
+                // Visit only the spans of this cell, even for long tables.
+                let first = job
+                    .sections
+                    .partition_point(|s| s.byte_range.end.0 <= range.start);
+                for section in job.sections[first..]
+                    .iter()
+                    .take_while(|s| s.byte_range.start.0 < range.end)
+                {
                     let start = section.byte_range.start.0.max(range.start);
                     let end = section.byte_range.end.0.min(range.end);
                     if start >= end {
@@ -107,9 +115,9 @@ pub(crate) fn prepare(
                     }
             })
             .collect();
-        let mut rows = Vec::new();
+        let mut rows = Vec::with_capacity(source.rows.len());
         for (source_row, jobs) in source.rows.iter().zip(jobs) {
-            let mut cells = Vec::new();
+            let mut cells = Vec::with_capacity(jobs.len());
             let mut left = 0.0;
             let mut height = style.size + 2.0 * padding;
             for (column, (range, mut cell)) in source_row.cells.iter().zip(jobs).enumerate() {
@@ -140,11 +148,13 @@ pub(crate) fn prepare(
             rows,
         });
     }
+    if tables.is_empty() {
+        return tables;
+    }
     job.sections.retain(|section| {
-        !tables.iter().any(|table| {
-            table.range.start <= section.byte_range.start.0
-                && section.byte_range.start.0 <= table.range.end
-        })
+        let at = section.byte_range.start.0;
+        let i = tables.partition_point(|table| table.range.end < at);
+        tables.get(i).is_none_or(|table| at < table.range.start)
     });
     for table in &tables {
         for (range, height) in table
@@ -172,10 +182,23 @@ pub(crate) fn prepare(
 }
 
 impl Table {
-    pub fn shapes(&self, top: impl Fn(usize) -> f32, style: &Style) -> Vec<Shape> {
+    pub fn shapes(
+        &self,
+        top: impl Fn(usize) -> f32,
+        style: &Style,
+        visible: &Range<usize>,
+    ) -> Vec<Shape> {
         let mut shapes = Vec::new();
         let stroke = Stroke::new(1.0, style.palette.quote);
-        for (index, row) in self.rows.iter().enumerate() {
+        let first = self
+            .rows
+            .partition_point(|row| row.range.end < visible.start);
+        for (offset, row) in self.rows[first..]
+            .iter()
+            .take_while(|row| row.range.start <= visible.end)
+            .enumerate()
+        {
+            let index = first + offset;
             let y = top(row.range.start);
             let rect = Rect::from_min_size(pos2(0.0, y), vec2(self.width, row.height));
             if index == 0 || index % 2 == 0 {
@@ -217,42 +240,48 @@ impl Table {
     }
 
     pub fn rect_at(&self, at: usize, top: impl Fn(usize) -> f32) -> Option<Rect> {
-        for row in &self.rows {
-            for cell in &row.cells {
-                if cell.range.start <= at && at <= cell.range.end {
-                    let offset = at - cell.range.start;
-                    let index = cell.galley.job.text[..offset].chars().count();
-                    return Some(
-                        cell.galley
-                            .pos_from_cursor(CCursor::new(index))
-                            .translate(cell.origin.to_vec2() + vec2(0.0, top(row.range.start))),
-                    );
-                }
-            }
+        if at < self.range.start || at > self.range.end {
+            return None;
         }
-        None
+        let row = self
+            .rows
+            .get(self.rows.partition_point(|row| row.range.end < at))?;
+        let cell = row
+            .cells
+            .iter()
+            .find(|cell| cell.range.start <= at && at <= cell.range.end)?;
+        let index = crate::char_of_byte(&cell.galley.job.text, at - cell.range.start);
+        Some(
+            cell.galley
+                .pos_from_cursor(CCursor::new(index))
+                .translate(cell.origin.to_vec2() + vec2(0.0, top(row.range.start))),
+        )
     }
 
     pub fn byte_at(&self, pos: Pos2, top: impl Fn(usize) -> f32) -> Option<usize> {
-        for row in &self.rows {
-            let y = top(row.range.start);
-            if pos.y < y || pos.y >= y + row.height || pos.x < 0.0 || pos.x > self.width {
-                continue;
-            }
-            for cell in &row.cells {
-                if cell.rect.min.x <= pos.x && pos.x <= cell.rect.max.x {
-                    let cursor = cell
-                        .galley
-                        .cursor_from_pos(pos - (cell.origin + vec2(0.0, y)));
-                    return Some(
-                        cell.range.start
-                            + crate::byte_of_char(&cell.galley.job.text, cursor.index.0),
-                    );
-                }
-            }
-            return Some(row.range.start);
+        if pos.x < 0.0 || pos.x > self.width {
+            return None;
         }
-        None
+        let index = self
+            .rows
+            .partition_point(|row| top(row.range.start) <= pos.y)
+            .checked_sub(1)?;
+        let row = &self.rows[index];
+        let y = top(row.range.start);
+        if pos.y >= y + row.height {
+            return None;
+        }
+        let Some(cell) = row
+            .cells
+            .iter()
+            .find(|cell| cell.rect.min.x <= pos.x && pos.x <= cell.rect.max.x)
+        else {
+            return Some(row.range.start);
+        };
+        let cursor = cell
+            .galley
+            .cursor_from_pos(pos - (cell.origin + vec2(0.0, y)));
+        Some(cell.range.start + crate::byte_of_char(&cell.galley.job.text, cursor.index.0))
     }
 }
 
@@ -344,14 +373,29 @@ mod tests {
                     .iter()
                     .any(|section| section.format.color == style.palette.tag)
             );
-            assert!(!table.shapes(top, style).is_empty());
+            assert!(!table.shapes(top, style, &table.range).is_empty());
+            let last = &table.rows.last().unwrap().range;
+            let shapes = table.shapes(top, style, last);
+            assert_eq!(
+                shapes
+                    .iter()
+                    .filter(|s| matches!(s, Shape::Text(_)))
+                    .count(),
+                table.rows.last().unwrap().cells.len()
+            );
+            assert!(
+                table
+                    .shapes(top, style, &(text.len() + 1..text.len() + 2))
+                    .is_empty()
+            );
         });
     }
 
     #[test]
     fn source_and_active_tables_remain_editable_text() {
         let text = "| a | b |\n| --- | --- |\n| c | d |";
-        for reveal in [Reveal::All, Reveal::Lines(&[25..26])] {
+        let cursor = 25..26;
+        for reveal in [Reveal::All, Reveal::Lines(std::slice::from_ref(&cursor))] {
             check(text, 320.0, reveal, |tables, _, _| {
                 assert!(tables.is_empty())
             });

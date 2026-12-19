@@ -119,7 +119,11 @@ impl RichApp {
             .path()
             .and_then(Path::parent)
             .map(Path::to_path_buf);
-        self.images.set_base(base);
+        if self.images.base() != base.as_deref() {
+            self.images.set_base(base);
+            // The same relative source can have different dimensions after Save As.
+            self.cache.page = None;
+        }
     }
 
     /// Reach the host's clipboard for rich copy and paste.
@@ -168,6 +172,10 @@ impl RichApp {
 
     pub fn bytes(&self) -> Result<Vec<u8>, String> {
         self.source.bytes()
+    }
+
+    pub fn recovery_snapshot(&self) -> Box<dyn FnOnce() -> Result<Vec<u8>, String> + Send> {
+        self.source.recovery_snapshot()
     }
 
     pub fn save(&mut self, path: &Path) -> Result<(), String> {

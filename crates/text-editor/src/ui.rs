@@ -5,7 +5,7 @@ use crate::edit::{self, Selection};
 use crate::layout::{self, BOLD_FAMILY, MONO_FAMILY, Palette, Reveal, Style};
 use crate::markdown::{self, Decoration, Parsed};
 use crate::syntax::{self, Language, Token};
-use crate::{Kind, TextApp, View, byte_of_char};
+use crate::{Kind, TextApp, View};
 use egui::text::{CCursor, Galley};
 use egui::{
     Color32, FontFamily, FontId, Key, Modifiers, Rect, RichText, Sense, Shape, Stroke, Ui, Vec2,
@@ -21,25 +21,63 @@ pub const HIGHLIGHT_LIMIT: usize = 2 << 20;
 /// What the layouter derived from the text, kept until the text changes.
 #[derive(Default)]
 pub struct Cache {
-    source: String,
     language: &'static str,
-    valid: bool,
+    kind: Option<Kind>,
     tokens: Vec<(Range<usize>, Token)>,
     parsed: Option<Parsed>,
-    /// `(byte, char)` index of every line start, for byte → char conversions.
-    line_starts: Vec<(usize, usize)>,
+    layout: Option<Layout>,
+    paragraphs: crate::paragraphs::Paragraphs,
     composing: bool,
 }
 
+/// A galley and its cell geometry must share the same source, view,
+/// wrapping width and font atlas.
+struct Layout {
+    style: Style,
+    view: View,
+    revealed: Vec<Range<usize>>,
+    galley: Arc<Galley>,
+    tables: Vec<crate::tables::Table>,
+    /// Character offset of each visual row, including soft wraps.
+    row_starts: Vec<usize>,
+}
+
+impl Layout {
+    fn visible_rows(&self, clip: Rect) -> Range<usize> {
+        let rows = &self.galley.rows;
+        // Include neighboring rows for outlines, taller glyphs and code backgrounds.
+        let first = rows
+            .partition_point(|row| row.max_y() < clip.top())
+            .saturating_sub(1);
+        let end = rows.partition_point(|row| row.min_y() <= clip.bottom());
+        first..(end + 1).min(rows.len())
+    }
+
+    fn row_top(&self, index: usize) -> f32 {
+        let row = self
+            .row_starts
+            .partition_point(|&start| start <= index)
+            .saturating_sub(1);
+        self.galley.rows.get(row).map_or(0.0, |row| row.min_y())
+    }
+}
+
 impl Cache {
+    // The galley already owns the source string. Reuse it for lookups,
+    // including edits made inside TextEdit before the revision advances.
+    fn renders(&self, text: &str) -> bool {
+        self.layout
+            .as_ref()
+            .is_some_and(|layout| layout.galley.job.text == text)
+    }
+
     fn update(&mut self, text: &str, kind: Kind, language: &'static Language) {
-        if self.valid && self.language == language.name && self.source == text {
+        if self.kind == Some(kind) && self.language == language.name && self.renders(text) {
             return;
         }
-        self.valid = true;
+        self.kind = Some(kind);
+        self.layout = None;
         self.language = language.name;
-        self.source.clear();
-        self.source.push_str(text);
         self.tokens.clear();
         self.parsed = None;
         match kind {
@@ -51,34 +89,63 @@ impl Cache {
                 }
             }
         }
-        self.line_starts.clear();
-        self.line_starts.push((0, 0));
-        let mut chars = 0;
-        let mut last = 0;
-        for (i, _) in text.match_indices('\n') {
-            chars += text[last..=i].chars().count();
-            last = i + 1;
-            self.line_starts.push((i + 1, chars));
-        }
     }
 
-    /// Character index of byte `at` in the cached text.
-    fn char_at(&self, at: usize) -> usize {
-        let at = at.min(self.source.len());
-        let line = self
-            .line_starts
-            .partition_point(|(byte, _)| *byte <= at)
-            .saturating_sub(1);
-        let (byte, char) = self.line_starts.get(line).copied().unwrap_or((0, 0));
-        let mut end = at;
-        while !self.source.is_char_boundary(end) {
-            end -= 1;
-        }
-        char + self.source[byte..end].chars().count()
+    pub(super) fn release_layout(&mut self) {
+        self.layout = None;
+        self.paragraphs = Default::default();
     }
 
-    fn cursor(&self, at: usize) -> CCursor {
-        CCursor::new(self.char_at(at))
+    fn layout(
+        &mut self,
+        ui: &Ui,
+        text: &str,
+        style: Style,
+        view: View,
+        revealed: &[Range<usize>],
+        measure: &Arc<Galley>,
+    ) -> Arc<Galley> {
+        if self.paragraphs.check_fonts(measure)
+            && let Some(layout) = &self.layout
+            && layout.style == style
+            && layout.view == view
+            && layout.revealed == revealed
+        {
+            return Arc::clone(&layout.galley);
+        }
+        let mut tables = Vec::new();
+        let job = if let Some(parsed) = &self.parsed {
+            let reveal = match view {
+                View::Source => Reveal::All,
+                View::Reading => Reveal::None,
+                View::Live => Reveal::Lines(revealed),
+            };
+            let mut job = layout::markdown_job(text, parsed, reveal, &style);
+            tables = crate::tables::prepare(ui, &mut job, parsed, reveal, &style);
+            job
+        } else {
+            layout::code_job(text, &self.tokens, &style)
+        };
+        let galley = self.paragraphs.layout(ui, job);
+        let mut offset = 0;
+        let row_starts = galley
+            .rows
+            .iter()
+            .map(|row| {
+                let start = offset;
+                offset += row.char_count_including_newline().0;
+                start
+            })
+            .collect();
+        self.layout = Some(Layout {
+            style,
+            view,
+            revealed: revealed.to_vec(),
+            galley: Arc::clone(&galley),
+            tables,
+            row_starts,
+        });
+        galley
     }
 }
 
@@ -243,6 +310,9 @@ fn run(app: &mut TextApp, id: &str, params: Value) {
 }
 
 fn shortcuts(app: &mut TextApp, ui: &mut Ui) {
+    if app.palette.is_some() {
+        return;
+    }
     let text_id = app.text_id();
     let focused = ui.memory(|m| m.has_focus(text_id));
     let markdown = app.kind == Kind::Markdown;
@@ -449,9 +519,7 @@ fn shortcuts(app: &mut TextApp, ui: &mut Ui) {
         match id {
             "edit.newline" => {
                 let selection = app.selection();
-                let text = app.text.clone();
-                let indent = app.indent.clone();
-                app.apply(edit::newline(&text, selection, markdown, &indent));
+                app.apply(edit::newline(&app.text, selection, markdown, &app.indent));
             }
             "format.toggleTask" => {
                 let selection = app.selection();
@@ -574,7 +642,11 @@ fn command_bar(app: &mut TextApp, ui: &mut Ui) {
                 .response;
             let c = pos2(response.rect.right() - 9.0, response.rect.center().y + 1.0);
             ui.painter().add(Shape::convex_polygon(
-                vec![c + vec2(-3.5, -2.0), c + vec2(3.5, -2.0), c + vec2(0.0, 2.0)],
+                vec![
+                    c + vec2(-3.5, -2.0),
+                    c + vec2(3.5, -2.0),
+                    c + vec2(0.0, 2.0),
+                ],
                 ui.visuals().weak_text_color(),
                 Stroke::NONE,
             ));
@@ -1067,13 +1139,11 @@ fn find_bar(app: &mut TextApp, ui: &mut Ui) {
             }
             let go = (response.lost_focus() && ui.input(|i| i.key_pressed(Key::Enter)))
                 || ui.button(tr(app, "跳转")).clicked();
-            let count = app.text.matches('\n').count() + 1;
+            let count = app.lines().len();
             ui.weak(tr(app, "{count} 行").replace("{count}", &count.to_string()));
             if go {
                 if let Ok(number) = line.trim().parse::<usize>() {
-                    let at = edit::offset_of_line(&app.text, number.max(1));
-                    app.select(Selection::caret(at));
-                    app.focus_text = true;
+                    app.jump_to_line(number.saturating_sub(1));
                 }
                 close = true;
             } else if ui.input(|i| i.key_pressed(Key::Escape)) || tool(ui, "✕", tr(app, "关闭"))
@@ -1123,7 +1193,12 @@ fn find_bar(app: &mut TextApp, ui: &mut Ui) {
         } else if count == 0 {
             tr(app, "无结果").to_owned()
         } else {
-            format!("{}/{count}", app.find.current.map_or(0, |c| c + 1))
+            let more = if count == crate::search::MATCH_LIMIT {
+                "+"
+            } else {
+                ""
+            };
+            format!("{}/{count}{more}", app.find.current.map_or(0, |c| c + 1))
         };
         ui.weak(label);
         if tool(ui, "↑", tr(app, "上一个")) {
@@ -1170,8 +1245,10 @@ fn find_bar(app: &mut TextApp, ui: &mut Ui) {
         app.replace_current();
     }
     if replace_all {
-        let count = app.replace_all();
-        app.notice = Some(tr(app, "已替换 {count} 处").replace("{count}", &count.to_string()));
+        app.notice = Some(match app.replace_all() {
+            Ok(count) => tr(app, "已替换 {count} 处").replace("{count}", &count.to_string()),
+            Err(error) => error,
+        });
     }
     if close {
         app.find.open = false;
@@ -1187,7 +1264,7 @@ fn status_bar(app: &mut TextApp, ui: &mut Ui) {
         let small = |text: String| RichText::new(text).size(11.5);
         let selection = app.selection();
         let head = selection.head.min(app.text.len());
-        let (line, column) = edit::line_column(&app.text, head);
+        let (line, column) = app.lines().line_column(&app.text, head);
         if let Some(notice) = &app.notice {
             ui.label(small(notice.clone()).color(ui.visuals().warn_fg_color));
         }
@@ -1197,7 +1274,10 @@ fn status_bar(app: &mut TextApp, ui: &mut Ui) {
                 .replace("{column}", &column.to_string()),
         ));
         if !selection.is_empty() {
-            let count = app.text[selection.range()].chars().count();
+            let count = app
+                .lines()
+                .char_at(&app.text, selection.head)
+                .abs_diff(app.lines().char_at(&app.text, selection.anchor));
             ui.label(small(
                 tr(app, "已选 {count} 字符").replace("{count}", &count.to_string()),
             ));
@@ -1263,7 +1343,7 @@ fn status_bar(app: &mut TextApp, ui: &mut Ui) {
                     },
                 );
             } else {
-                let words = word_count(&app.text);
+                let words = app.lines().words(&app.text);
                 ui.label(small(
                     tr(app, "{count} 字").replace("{count}", &words.to_string()),
                 ));
@@ -1298,77 +1378,112 @@ pub fn word_count(text: &str) -> usize {
 }
 
 pub(crate) fn outline(app: &mut TextApp, ui: &mut Ui) {
-    let headings: Vec<_> = app
+    let headings = app
         .cache
         .parsed
         .as_ref()
-        .map(|p| {
-            p.headings
-                .iter()
-                .map(|h| (h.level, h.title.clone(), h.start))
-                .collect()
-        })
+        .map(|p| p.headings.as_slice())
         .unwrap_or_default();
     if headings.is_empty() {
         ui.weak(tr(app, "没有标题"));
         return;
     }
     let head = app.selection().head;
-    let current = headings.iter().rposition(|(_, _, start)| *start <= head);
-    let min_level = headings
-        .iter()
-        .map(|(level, _, _)| *level)
-        .min()
-        .unwrap_or(1);
-    egui::ScrollArea::vertical()
-        .auto_shrink(false)
-        .show(ui, |ui| {
-            for (index, (level, title, start)) in headings.iter().enumerate() {
+    let current = headings.partition_point(|h| h.start <= head).checked_sub(1);
+    let min_level = headings.iter().map(|h| h.level).min().unwrap_or(1);
+    let height =
+        ui.spacing().interact_size.y.max(
+            ui.text_style_height(&egui::TextStyle::Button) + 2.0 * ui.spacing().button_padding.y,
+        );
+    let mut jump = None;
+    egui::ScrollArea::vertical().auto_shrink(false).show_rows(
+        ui,
+        height,
+        headings.len(),
+        |ui, visible| {
+            for index in visible {
+                let heading = &headings[index];
                 ui.horizontal(|ui| {
-                    ui.add_space(f32::from(level - min_level) * 14.0);
-                    let text = if title.is_empty() {
-                        "—".to_owned()
+                    ui.add_space(f32::from(heading.level - min_level) * 14.0);
+                    let title = if heading.title.is_empty() {
+                        "—"
                     } else {
-                        title.clone()
+                        &heading.title
                     };
-                    if ui.selectable_label(current == Some(index), text).clicked() {
-                        app.select(Selection::caret(*start));
-                        app.focus_text = true;
+                    if ui
+                        .add(egui::Button::selectable(current == Some(index), title).truncate())
+                        .clicked()
+                    {
+                        jump = Some(heading.start);
                     }
                 });
             }
-        });
+        },
+    );
+    if let Some(start) = jump {
+        app.select(Selection::caret(start));
+        app.focus_text = true;
+    }
+}
+
+fn decoration_range(decoration: &Decoration) -> &Range<usize> {
+    match decoration {
+        Decoration::CodeBlock { range, .. }
+        | Decoration::Quote { line: range, .. }
+        | Decoration::Rule(range)
+        | Decoration::Bullet(range)
+        | Decoration::Task { marker: range, .. } => range,
+    }
+}
+
+/// The parser emits decorations in source order. Starting at a logical line
+/// keeps nested markers (a task inside a quote) together. Only a fenced code
+/// block can start on a previous line and extend through the first one.
+fn decorations_in(items: &[Decoration], lines: Range<usize>) -> impl Iterator<Item = &Decoration> {
+    let first = items
+        .partition_point(|d| decoration_range(d).start < lines.start)
+        .saturating_sub(1);
+    items[first..]
+        .iter()
+        .take_while(move |d| decoration_range(d).start <= lines.end)
+        .filter(move |d| decoration_range(d).end >= lines.start)
 }
 
 /// The byte ranges of the lines the cursor or selection is on, while the text has focus.
 fn revealed_lines(app: &TextApp, focused: bool) -> Vec<Range<usize>> {
-    if !focused {
+    if !focused || app.kind != Kind::Markdown || app.view != View::Live {
         return Vec::new();
     }
     let selection = app.selection();
     let text = &app.text;
     let range = selection.range();
     let range = range.start.min(text.len())..range.end.min(text.len());
-    let mut lines = vec![edit::line_start(text, range.start)..edit::line_end(text, range.end)];
+    let mut lines = edit::line_start(text, range.start)..edit::line_end(text, range.end);
     // Inside a code block its fences show too, as in Obsidian.
     if let Some(parsed) = &app.cache.parsed
-        && app.cache.source.len() == text.len()
+        && app.cache.renders(text)
     {
-        for decoration in &parsed.decorations {
+        for decoration in decorations_in(&parsed.decorations, lines.clone()) {
             if let Decoration::CodeBlock { range: block, .. } = decoration
                 && block.start <= range.end
                 && range.start <= block.end
             {
-                lines.push(block.clone());
+                lines.start = lines.start.min(block.start);
+                lines.end = lines.end.max(block.end);
             }
         }
-        for table in &parsed.tables {
-            if table.range.start <= range.end && range.start <= table.range.end {
-                lines.push(table.range.clone());
-            }
+        let first = parsed
+            .tables
+            .partition_point(|table| table.range.end < range.start);
+        for table in parsed.tables[first..]
+            .iter()
+            .take_while(|table| table.range.start <= range.end)
+        {
+            lines.start = lines.start.min(table.range.start);
+            lines.end = lines.end.max(table.range.end);
         }
     }
-    lines
+    vec![lines]
 }
 
 fn editor(app: &mut TextApp, ui: &mut Ui) {
@@ -1376,15 +1491,25 @@ fn editor(app: &mut TextApp, ui: &mut Ui) {
     let text_id = app.text_id();
     let markdown = app.kind == Kind::Markdown;
     let reading = markdown && app.view == View::Reading;
+    // An unfocused TextEdit collapses its selection before processing input.
+    // Request focus first so navigation before the first frame also works.
+    if std::mem::take(&mut app.focus_text) && !reading && !app.find.open && app.palette.is_none() {
+        ctx.memory_mut(|m| m.request_focus(text_id));
+    }
     let focused = ctx.memory(|m| m.has_focus(text_id));
     let (bold, mono) = families(&ctx);
     let palette = Palette::new(ui.visuals().dark_mode, ui.visuals().text_color());
     let size = app.font_size;
     let mono_size = if markdown { size * 0.92 } else { size };
-    let char_width = ctx
-        .fonts_mut(|f| f.glyph_width(&FontId::new(mono_size, mono.clone()), '0'))
-        .max(4.0);
-    let line_count = app.text.matches('\n').count() + 1;
+    let measure = ctx.fonts_mut(|f| {
+        f.layout_no_wrap(
+            "0".into(),
+            FontId::new(mono_size, mono.clone()),
+            palette.text,
+        )
+    });
+    let char_width = measure.size().x.max(4.0);
+    let line_count = app.lines().len();
     let gutter = if !markdown && app.line_numbers {
         (line_count.to_string().len().max(3) as f32) * char_width + 24.0
     } else {
@@ -1423,10 +1548,15 @@ fn editor(app: &mut TextApp, ui: &mut Ui) {
         state.store(&ctx, text_id);
     }
     let scroll_to = app.scroll_to.take();
-    let focus_text = std::mem::take(&mut app.focus_text);
+    let held_selection = if (app.find.open && !focused) || app.palette.is_some() {
+        egui::TextEdit::load_state(&ctx, text_id)
+            .and_then(|state| state.cursor.char_range())
+            .filter(|range| !range.is_empty())
+    } else {
+        None
+    };
     let mut clicked_task: Option<usize> = None;
     let mut clicked_link: Option<markdown::Link> = None;
-    let mut rendered_tables = Vec::new();
     scroll.show(ui, |ui| {
         let background = ui.painter().add(Shape::Noop);
         let height = ui.available_height();
@@ -1442,25 +1572,14 @@ fn editor(app: &mut TextApp, ui: &mut Ui) {
                         cache.update(text, kind, language);
                         let mut style = style.clone();
                         style.wrap_width = if wrap { wrap_width } else { f32::INFINITY };
-                        rendered_tables.clear();
-                        let job = match (kind, &cache.parsed) {
-                            (Kind::Markdown, Some(parsed)) => {
-                                let reveal = match view {
-                                    View::Source => Reveal::All,
-                                    View::Reading => Reveal::None,
-                                    View::Live => Reveal::Lines(reveal_lines),
-                                };
-                                let mut job = layout::markdown_job(text, parsed, reveal, &style);
-                                rendered_tables = crate::tables::prepare(
-                                    ui, &mut job, parsed, reveal, &style,
-                                );
-                                job
-                            }
-                            _ => layout::code_job(text, &cache.tokens, &style),
-                        };
-                        ui.fonts_mut(|f| f.layout_job(job))
+                        cache.layout(ui, text, style, view, reveal_lines, &measure)
                     };
-                let edit = egui::TextEdit::multiline(&mut app.text)
+                let mut buffer = crate::history::Buffer {
+                    text: &mut app.text,
+                    history: &mut app.history,
+                    time: ui.input(|input| input.time),
+                };
+                let edit = egui::TextEdit::multiline(&mut buffer)
                     .id(text_id)
                     .frame(egui::Frame::NONE)
                     .margin(egui::Margin::symmetric(0, if markdown { 28 } else { 6 }))
@@ -1471,9 +1590,13 @@ fn editor(app: &mut TextApp, ui: &mut Ui) {
                     })
                     .min_size(vec2(0.0, height))
                     .lock_focus(true)
-                    .interactive(!reading)
+                    .interactive(!reading && app.palette.is_none())
                     .layouter(&mut layouter);
-                edit.show(ui)
+                let mut output = edit.show(ui);
+                // The application already owns the delta history. Drop the
+                // widget's duplicate full-document snapshots after this pass.
+                output.state.clear_undoer();
+                output
             })
             .inner;
         if app.typewriter {
@@ -1483,28 +1606,49 @@ fn editor(app: &mut TextApp, ui: &mut Ui) {
         if output.response.changed() {
             app.changed();
         }
-        if output.response.changed() || app.undoer.is_in_flux() {
-            app.typed(ui.input(|i| i.time));
-        }
-        if focus_text && !reading {
-            output.response.request_focus();
+        // Keep the selected match while typing in Find or Replace. The user
+        // can then replace it, or close the bar and edit the selection.
+        if let Some(range) = held_selection
+            && !output.response.has_focus()
+            && !output.response.changed()
+        {
+            let mut state = output.state.clone();
+            state.cursor.set_char_range(Some(range));
+            state.store(&ctx, text_id);
         }
         let galley = output.galley.clone();
         let origin = output.galley_pos;
         let clip = ui.clip_rect();
         let cache = &app.cache;
-        let row_top = |at: usize| galley.pos_from_cursor(cache.cursor(at)).top();
+        let Some(layout) = cache.layout.as_ref() else {
+            return;
+        };
+        let rendered_tables = &layout.tables;
+        let lines = app.lines();
+        let cursor = |at: usize| CCursor::new(lines.char_at(&app.text, at));
+        let row_top = |at: usize| layout.row_top(cursor(at).index.0);
+        let visible_rows = layout.visible_rows(clip.translate(-origin.to_vec2()).expand(8.0));
+        let row_byte = |row: usize| {
+            layout
+                .row_starts
+                .get(row)
+                .map_or(app.text.len(), |&start| lines.byte_at(&app.text, start))
+        };
+        let visible = row_byte(visible_rows.start)..row_byte(visible_rows.end);
         let rect_of = |at: usize| {
             rendered_tables
-                .iter()
-                .find_map(|table| table.rect_at(at, row_top))
-                .unwrap_or_else(|| galley.pos_from_cursor(cache.cursor(at)))
+                .get(rendered_tables.partition_point(|table| table.range.end < at))
+                .and_then(|table| table.rect_at(at, row_top))
+                .unwrap_or_else(|| galley.pos_from_cursor(cursor(at)))
                 .translate(origin.to_vec2())
         };
+        let first = rendered_tables.partition_point(|table| table.range.end < visible.start);
+        let end = rendered_tables.partition_point(|table| table.range.start <= visible.end);
+        let visible_tables = &rendered_tables[first..end];
         let mut shapes: Vec<Shape> = Vec::new();
         let mut over: Vec<Shape> = Vec::new();
-        for table in &rendered_tables {
-            for mut shape in table.shapes(row_top, &style) {
+        for table in visible_tables {
+            for mut shape in table.shapes(row_top, &style, &visible) {
                 shape.translate(origin.to_vec2());
                 if matches!(shape, Shape::Text(_)) {
                     over.push(shape);
@@ -1529,7 +1673,11 @@ fn editor(app: &mut TextApp, ui: &mut Ui) {
                 .current
                 .and_then(|c| app.find.matches.get(c))
                 .cloned();
-            for m in app.find.matches.iter().take(5000) {
+            let first = app.find.matches.partition_point(|m| m.end < visible.start);
+            for m in app.find.matches[first..]
+                .iter()
+                .take_while(|m| m.start <= visible.end)
+            {
                 let start = rect_of(m.start);
                 if start.bottom() < clip.top() || start.top() > clip.bottom() {
                     continue;
@@ -1567,7 +1715,8 @@ fn editor(app: &mut TextApp, ui: &mut Ui) {
                     .iter()
                     .any(|r| r.start <= range.end && range.start <= r.end)
             };
-            for decoration in &parsed.decorations {
+            let first_line = lines.line_start(&app.text, lines.line_of(visible.start));
+            for decoration in decorations_in(&parsed.decorations, first_line..visible.end) {
                 match decoration {
                     Decoration::CodeBlock { range, label } => {
                         let top = rect_of(range.start).top();
@@ -1673,12 +1822,12 @@ fn editor(app: &mut TextApp, ui: &mut Ui) {
             if let Some(pointer) = ui.input(|i| i.pointer.hover_pos())
                 && output.response.rect.contains(pointer)
             {
-                let table_byte = rendered_tables
+                let table_byte = visible_tables
                     .iter()
                     .find_map(|table| table.byte_at(pointer - origin.to_vec2(), row_top));
                 let byte = table_byte.unwrap_or_else(|| {
                     let at = galley.cursor_from_pos(pointer - origin);
-                    byte_of_char(&app.text, at.index.0)
+                    lines.byte_at(&app.text, at.index.0)
                 });
                 if let Some(byte) = table_byte
                     && !reading
@@ -1686,9 +1835,9 @@ fn editor(app: &mut TextApp, ui: &mut Ui) {
                     && !command
                 {
                     let mut state = output.state.clone();
-                    state.cursor.set_char_range(Some(egui::text::CCursorRange::one(
-                        cache.cursor(byte),
-                    )));
+                    state
+                        .cursor
+                        .set_char_range(Some(egui::text::CCursorRange::one(cursor(byte))));
                     state.store(&ctx, text_id);
                     output.response.request_focus();
                     ctx.request_repaint();
@@ -1721,14 +1870,14 @@ fn editor(app: &mut TextApp, ui: &mut Ui) {
         ui.painter().set(background, Shape::Vec(shapes));
         // Gutter line numbers.
         if gutter > 0.0 {
-            let current_line =
-                edit::line_column(&app.text, app.selection().head.min(app.text.len())).0;
+            let current_line = lines.line_of(app.selection().head) + 1;
             let painter = ui.painter();
             let font = FontId::new(mono_size * 0.92, mono.clone());
             let x = origin.x - side - 12.0;
-            let mut number = 1;
-            let mut new_line = true;
-            for row in &galley.rows {
+            let mut number = lines.line_of(visible.start) + 1;
+            let mut new_line =
+                visible_rows.start == 0 || galley.rows[visible_rows.start - 1].ends_with_newline;
+            for row in &galley.rows[visible_rows] {
                 if new_line {
                     let y = origin.y + row.pos.y;
                     if y + row.size.y >= clip.top() && y <= clip.bottom() {
@@ -1745,9 +1894,11 @@ fn editor(app: &mut TextApp, ui: &mut Ui) {
                             color,
                         );
                     }
-                    number += 1;
                 }
                 new_line = row.ends_with_newline;
+                if new_line {
+                    number += 1;
+                }
             }
         }
         if !over.is_empty() {
@@ -1763,8 +1914,8 @@ fn editor(app: &mut TextApp, ui: &mut Ui) {
             let head = app.selection().head.min(app.text.len());
             let key = (head, app.generation);
             if app.typewriter_at != Some(key) {
-                app.typewriter_at = Some(key);
                 ui.scroll_to_rect(rect_of(head), Some(egui::Align::Center));
+                app.typewriter_at = Some(key);
             }
         }
     });
@@ -1892,6 +2043,264 @@ pub(crate) fn percent_decode(text: &str) -> String {
 mod tests {
     use super::*;
 
+    fn frame(
+        app: &mut TextApp,
+        ctx: &egui::Context,
+        width: f32,
+        events: Vec<egui::Event>,
+    ) -> egui::FullOutput {
+        let input = egui::RawInput {
+            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(width, 630.0))),
+            focused: true,
+            events,
+            ..Default::default()
+        };
+        ctx.run_ui(input, |ui| app.hosted_ui(ui))
+    }
+
+    fn shortcut(key: Key, modifiers: Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            modifiers,
+            physical_key: Some(key),
+            pressed: true,
+            repeat: false,
+        }
+    }
+
+    #[test]
+    fn decorations_near_the_viewport_match_a_full_scan_including_nested_markers() {
+        let text = "- [ ] first\n> - [x] nested\n~~~rust\nline one\nline two\n~~~\n\n---\n- item\n";
+        let parsed = markdown::parse(text);
+        for line in &parsed.lines {
+            let range = &line.range;
+            let expected = parsed.decorations.iter().filter(|d| {
+                let r = decoration_range(d);
+                r.start <= range.end && r.end >= range.start
+            });
+            assert!(decorations_in(&parsed.decorations, range.clone()).eq(expected));
+        }
+    }
+
+    #[test]
+    fn scrolling_a_long_outline_and_clicking_a_late_heading_uses_its_byte_offset() {
+        use egui::{Event, MouseWheelSource, MouseWheelUnit, TouchPhase};
+        let text: String = (0..800).map(|i| format!("## 标题 {i}\n")).collect();
+        let mut app = TextApp::from_bytes(Kind::Markdown, "headings.md", text.as_bytes()).unwrap();
+        app.cache.parsed = Some(markdown::parse(&text));
+        let ctx = egui::Context::default();
+        let mut run = |events| {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(250.0, 300.0))),
+                focused: true,
+                events,
+                ..Default::default()
+            };
+            ctx.run_ui(input, |ui| outline(&mut app, ui))
+        };
+        for _ in 0..2 {
+            run(vec![]).drop_without_applying_deltas();
+        }
+        run(vec![
+            Event::PointerMoved(pos2(50.0, 100.0)),
+            Event::MouseWheel {
+                unit: MouseWheelUnit::Point,
+                delta: vec2(0.0, -50_000.0),
+                phase: TouchPhase::Move,
+                source: MouseWheelSource::Unknown,
+                modifiers: Modifiers::NONE,
+            },
+        ])
+        .drop_without_applying_deltas();
+        for _ in 0..30 {
+            run(vec![]).drop_without_applying_deltas();
+        }
+        let output = run(vec![]);
+        let pos = output
+            .shapes
+            .iter()
+            .find_map(|s| match &s.shape {
+                Shape::Text(t) if t.galley.job.text == "标题 795" => {
+                    Some(t.pos + t.galley.size() * 0.5)
+                }
+                _ => None,
+            })
+            .expect("a heading near the end is visible");
+        output.drop_without_applying_deltas();
+        for pressed in [true, false] {
+            run(vec![
+                Event::PointerMoved(pos),
+                Event::PointerButton {
+                    pos,
+                    button: egui::PointerButton::Primary,
+                    pressed,
+                    modifiers: Modifiers::NONE,
+                },
+            ])
+            .drop_without_applying_deltas();
+        }
+        assert_eq!(
+            app.selection(),
+            Selection::caret(text.find("## 标题 795").unwrap())
+        );
+    }
+
+    #[test]
+    fn preselected_text_ime_paste_and_commands_use_one_undo_stack() {
+        let mut app =
+            TextApp::from_bytes(Kind::PlainText, "a.txt", "甲乙\nend".as_bytes()).unwrap();
+        app.select(Selection::new(3, 6));
+        assert_eq!(app.selection(), Selection::new(3, 6));
+        let ctx = egui::Context::default();
+        let run = |app: &mut TextApp, events| {
+            frame(app, &ctx, 900.0, events).drop_without_applying_deltas()
+        };
+        for _ in 0..4 {
+            run(&mut app, vec![]);
+        }
+        assert_eq!(app.selection(), Selection::new(3, 6));
+        run(&mut app, vec![egui::Event::Text("🙂".into())]);
+        assert_eq!(app.text(), "甲🙂\nend");
+        assert_eq!(app.selection(), Selection::caret(7));
+        assert!(app.dirty());
+        run(&mut app, vec![shortcut(Key::Z, Modifiers::COMMAND)]);
+        assert_eq!(app.text(), "甲乙\nend");
+        assert!(!app.dirty());
+        run(&mut app, vec![shortcut(Key::Y, Modifiers::COMMAND)]);
+        assert_eq!(app.text(), "甲🙂\nend");
+        run(
+            &mut app,
+            vec![egui::Event::Ime(egui::ImeEvent::Preedit {
+                text: "zhong".into(),
+                active_range_chars: None,
+            })],
+        );
+        run(
+            &mut app,
+            vec![egui::Event::Ime(egui::ImeEvent::Commit("中".into()))],
+        );
+        run(&mut app, vec![egui::Event::Paste("文".into())]);
+        assert_eq!(app.text(), "甲🙂中文\nend");
+        app.command("edit.undo", Value::Null).unwrap();
+        assert_eq!(app.text(), "甲🙂\nend");
+        assert!(app.undo(false));
+        assert!(!app.dirty());
+    }
+
+    #[test]
+    fn replace_current_survives_focus_in_the_search_field() {
+        let mut app = TextApp::from_bytes(Kind::PlainText, "text.txt", b"cat and cat").unwrap();
+        let ctx = egui::Context::default();
+        let render =
+            |app: &mut TextApp| frame(app, &ctx, 900.0, vec![]).drop_without_applying_deltas();
+        render(&mut app);
+        app.command("edit.replace", Value::Null).unwrap();
+        app.find.query = "cat".into();
+        app.find.replacement = "猫".into();
+        app.find_step(true);
+        for _ in 0..3 {
+            render(&mut app);
+        }
+        assert!(!ctx.memory(|mem| mem.has_focus(app.text_id())));
+        assert_eq!(app.selection().range(), 0..3);
+        app.replace_current();
+        render(&mut app);
+        assert_eq!(app.text(), "猫 and cat");
+        assert_eq!(app.selection().range(), 8..11);
+        app.replace_current();
+        assert_eq!(app.text(), "猫 and 猫");
+        assert_eq!(app.find.current, None);
+    }
+
+    #[test]
+    fn layout_tracks_text_view_wrap_zoom_theme_and_font_atlas() {
+        let source = "# Start\n\n| A | B |\n| --- | --- |\n| abc | def |\n\nlast";
+        let mut app = TextApp::from_bytes(Kind::Markdown, "a.md", source.as_bytes()).unwrap();
+        let ctx = egui::Context::default();
+        let draw = |app: &mut TextApp, width| {
+            frame(app, &ctx, width, vec![]).drop_without_applying_deltas();
+            let layout = app.cache.layout.as_ref().unwrap();
+            assert_eq!(layout.galley.job.text, app.text());
+            Arc::clone(&layout.galley)
+        };
+        for _ in 0..4 {
+            draw(&mut app, 900.0);
+        }
+        let first = draw(&mut app, 900.0);
+        assert!(Arc::ptr_eq(&first, &draw(&mut app, 900.0)));
+        assert_eq!(app.cache.layout.as_ref().unwrap().tables.len(), 1);
+        app.apply(edit::Edit {
+            range: 2..7,
+            text: "Hello".into(),
+            selection: Selection::caret(7),
+        });
+        let changed = draw(&mut app, 900.0);
+        assert!(!Arc::ptr_eq(&first, &changed));
+        let narrow = draw(&mut app, 500.0);
+        assert!(narrow.job.wrap.max_width < changed.job.wrap.max_width);
+        app.command("view.zoomIn", Value::Null).unwrap();
+        let large = draw(&mut app, 500.0);
+        assert!(!Arc::ptr_eq(&narrow, &large));
+        let dark = ctx.global_style().visuals.dark_mode;
+        ctx.set_visuals(if dark {
+            egui::Visuals::light()
+        } else {
+            egui::Visuals::dark()
+        });
+        let themed = draw(&mut app, 500.0);
+        assert!(!Arc::ptr_eq(&large, &themed));
+        let mut fonts = ctx.fonts(|f| f.definitions().clone());
+        fonts
+            .families
+            .insert(FontFamily::Name("test".into()), vec![]);
+        ctx.set_fonts(fonts);
+        assert!(!Arc::ptr_eq(&themed, &draw(&mut app, 500.0)));
+        app.view = View::Source;
+        draw(&mut app, 500.0);
+        assert!(app.cache.layout.as_ref().unwrap().tables.is_empty());
+        app.view = View::Live;
+        app.select(Selection::caret(source.find("abc").unwrap()));
+        draw(&mut app, 500.0);
+        assert!(app.cache.layout.as_ref().unwrap().tables.is_empty());
+        app.view = View::Reading;
+        draw(&mut app, 500.0);
+        assert_eq!(app.cache.layout.as_ref().unwrap().tables.len(), 1);
+        app.hosted_deactivate(&ctx).unwrap();
+        assert!(app.cache.layout.is_none());
+    }
+
+    #[test]
+    fn scroll_to_late_search_hit_paints_it_and_its_gutter_number() {
+        let mut app =
+            TextApp::from_bytes(Kind::PlainText, "a.rs", "cat\n".repeat(6_100).as_bytes()).unwrap();
+        let ctx = egui::Context::default();
+        app.find.open = true;
+        app.find.query = "cat".into();
+        app.jump_to_line(6_080);
+        app.find_step(true);
+        assert_eq!(app.find.current, Some(6_080));
+        for _ in 0..30 {
+            frame(&mut app, &ctx, 900.0, vec![]).drop_without_applying_deltas();
+        }
+        let output = frame(&mut app, &ctx, 900.0, vec![]);
+        let color = app
+            .cache
+            .layout
+            .as_ref()
+            .unwrap()
+            .style
+            .palette
+            .current_match_bg;
+        assert!(
+            output
+                .shapes
+                .iter()
+                .any(|s| matches!(&s.shape, Shape::Text(t) if t.galley.job.text == "6081"))
+        );
+        assert!(output.shapes.iter().any(|s| matches!(&s.shape, Shape::Vec(items) if items.iter().any(|s| matches!(s, Shape::Rect(r) if r.fill == color)))));
+        output.drop_without_applying_deltas();
+    }
+
     #[test]
     fn counts_words_in_mixed_text() {
         assert_eq!(word_count("Hello, world! 你好世界 don't"), 7);
@@ -1904,17 +2313,6 @@ mod tests {
         assert_eq!(percent_decode("%E4%B8%AD"), "中");
         assert_eq!(percent_decode("bad%zz"), "bad%zz");
         assert_eq!(slug("Hello World"), "hello-world");
-    }
-
-    #[test]
-    fn cache_maps_bytes_to_chars() {
-        let mut cache = Cache::default();
-        cache.update("a中\nb文c", Kind::PlainText, &syntax::PLAIN);
-        assert_eq!(cache.char_at(0), 0);
-        assert_eq!(cache.char_at(4), 2);
-        assert_eq!(cache.char_at(5), 3);
-        assert_eq!(cache.char_at(9), 5);
-        assert_eq!(cache.char_at(100), 6);
     }
 
     #[test]

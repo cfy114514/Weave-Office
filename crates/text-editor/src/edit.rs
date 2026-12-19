@@ -545,64 +545,13 @@ pub fn toggle_task(text: &str, marker: usize) -> Option<Edit> {
     })
 }
 
-/// Byte ranges of every match of `query`.
+/// Byte ranges of the first 100,000 matches, for navigating and highlighting.
 pub fn find_all(text: &str, query: &str, match_case: bool, whole_word: bool) -> Vec<Range<usize>> {
-    if query.is_empty() {
-        return Vec::new();
-    }
     let mut out = Vec::new();
-    let boundary = |at: usize| {
-        let before = text[..at].chars().next_back();
-        before.is_none_or(|c| !(c.is_alphanumeric() || c == '_'))
-    };
-    let end_boundary = |at: usize| {
-        let after = text[at..].chars().next();
-        after.is_none_or(|c| !(c.is_alphanumeric() || c == '_'))
-    };
-    if match_case {
-        for (i, m) in text.match_indices(query) {
-            if !whole_word || (boundary(i) && end_boundary(i + m.len())) {
-                out.push(i..i + m.len());
-            }
-            if out.len() >= 100_000 {
-                break;
-            }
-        }
-        return out;
-    }
-    // Case-insensitive: compare lowercase per char so byte offsets stay in the original text.
-    let needle: Vec<char> = query.chars().flat_map(char::to_lowercase).collect();
-    let chars: Vec<(usize, char)> = text.char_indices().collect();
-    let mut i = 0;
-    while i < chars.len() {
-        let mut j = 0;
-        let mut k = i;
-        let mut lowered = Vec::new();
-        while j < needle.len() && k < chars.len() {
-            if lowered.is_empty() {
-                lowered = chars[k].1.to_lowercase().collect();
-                lowered.reverse();
-                k += 1;
-            }
-            if lowered.pop() != Some(needle[j]) {
-                break;
-            }
-            j += 1;
-        }
-        if j == needle.len() && lowered.is_empty() {
-            let start = chars[i].0;
-            let end = chars.get(k).map_or(text.len(), |c| c.0);
-            if !whole_word || (boundary(start) && end_boundary(end)) {
-                out.push(start..end);
-                if out.len() >= 100_000 {
-                    break;
-                }
-                i = k.max(i + 1);
-                continue;
-            }
-        }
-        i += 1;
-    }
+    crate::search::Matcher::new(query, match_case, whole_word).visit(text, |range| {
+        out.push(range);
+        out.len() < crate::search::MATCH_LIMIT
+    });
     out
 }
 

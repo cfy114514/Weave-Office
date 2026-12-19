@@ -8109,6 +8109,7 @@ dependencies = [
  "egui",
  "image",
  "serde_json",
+ "tempfile",
  "weave-ribbon",
  "weave-text-editor",
 ]
@@ -8118,6 +8119,7 @@ name = "weave-system-fonts"
 version = "0.1.0"
 dependencies = [
  "skrifa 0.44.0",
+ "tempfile",
 ]
 
 [[package]]
@@ -8130,6 +8132,7 @@ dependencies = [
  "encoding_rs",
  "serde_json",
  "tempfile",
+ "unicode-bidi",
  "weave-ribbon",
 ]
 
