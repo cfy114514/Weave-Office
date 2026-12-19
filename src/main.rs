@@ -8,14 +8,15 @@ use weave_office::app::WeaveApp;
 fn main() -> eframe::Result {
     let args: Vec<_> = std::env::args_os().skip(1).collect();
     // `weave-office <verb> …` (create, view, run, batch …) is the command line: no window.
-    let console_output = weave_cli::is_cli(&args)
+    let cli = weave_cli::is_cli(&args);
+    let console_output = cli
         || args
             .iter()
             .any(|s| s == "--help" || s == "-h" || s == "--version");
     if console_output {
         attach_parent_console();
     }
-    if weave_cli::is_cli(&args) {
+    if cli {
         std::process::exit(weave_cli::main(&args));
     }
     if args.iter().any(|s| s == "--help" || s == "-h") {

@@ -87,11 +87,16 @@ const PATHS_HELP: &str = "Paths (1-based; / is the whole document)
 ";
 
 /// Whether `args` (the command line after the program name) asks for the CLI rather than the
-/// app: the first argument is a verb and not also the name of an existing file.
+/// app: a verb or a global CLI switch. Existing file names still open in the app.
 pub fn is_cli(args: &[OsString]) -> bool {
-    args.first()
-        .and_then(|a| a.to_str())
-        .is_some_and(|first| VERBS.contains(&first) && !Path::new(first).exists())
+    args.first().and_then(|a| a.to_str()).is_some_and(|first| {
+        (VERBS.contains(&first)
+            || matches!(
+                first,
+                "--json" | "--dry-run" | "--keep-going" | "--force" | "--save"
+            ))
+            && !Path::new(first).exists()
+    })
 }
 
 /// What one run printed, and its exit status.
@@ -159,23 +164,29 @@ impl Reply {
 
 fn success(reply: Reply, json_mode: bool) -> Outcome {
     if json_mode {
-        let mut env = json!({"ok": true, "data": reply.data});
+        let mut env = json!({"ok": true});
+        env["data"] = reply.data;
         if !reply.notes.is_empty() {
-            env["notes"] = json!(reply.notes);
+            env["notes"] = Value::Array(reply.notes.into_iter().map(Value::String).collect());
         }
         return Outcome {
             code: 0,
-            stdout: format!(
-                "{}\n",
-                serde_json::to_string_pretty(&env).unwrap_or_default()
-            ),
+            stdout: json_line(&env),
             stderr: String::new(),
         };
     }
     let stdout = match reply.text {
         Some(t) if t.is_empty() => String::new(),
-        Some(t) => format!("{}\n", t.trim_end_matches('\n')),
-        None => format!("{}\n", pretty(&reply.data)),
+        Some(mut t) => {
+            t.truncate(t.trim_end_matches('\n').len());
+            t.push('\n');
+            t
+        }
+        None => {
+            let mut t = pretty(&reply.data);
+            t.push('\n');
+            t
+        }
     };
     let stderr = reply.notes.iter().map(|n| format!("{n}\n")).collect();
     Outcome {
@@ -187,13 +198,11 @@ fn success(reply: Reply, json_mode: bool) -> Outcome {
 
 fn failure(e: &CliError, json_mode: bool) -> Outcome {
     if json_mode {
-        let env = json!({"ok": false, "error": e.to_json()});
+        let mut env = json!({"ok": false});
+        env["error"] = e.to_json();
         Outcome {
             code: e.exit_code(),
-            stdout: format!(
-                "{}\n",
-                serde_json::to_string_pretty(&env).unwrap_or_default()
-            ),
+            stdout: json_line(&env),
             stderr: String::new(),
         }
     } else {
@@ -203,6 +212,12 @@ fn failure(e: &CliError, json_mode: bool) -> Outcome {
             stderr: format!("{e}\n"),
         }
     }
+}
+
+fn json_line(v: &Value) -> String {
+    let mut line = serde_json::to_string_pretty(v).unwrap_or_default();
+    line.push('\n');
+    line
 }
 
 fn pretty(v: &Value) -> String {
@@ -302,6 +317,13 @@ impl Opts {
                 "--input" | "-i" => o.input = Some(value(&mut it, a)?.into()),
                 "--commands" => o.commands = Some(value(&mut it, a)?),
                 "--type" | "-t" => o.node_type = Some(value(&mut it, a)?.to_ascii_lowercase()),
+                "--after" | "--before" | "--index"
+                    if !matches!(o.position, edit::Position::End) =>
+                {
+                    return Err(CliError::usage(
+                        "use just one of --after, --before or --index",
+                    ));
+                }
                 "--after" => o.position = edit::Position::After(value(&mut it, a)?),
                 "--before" => o.position = edit::Position::Before(value(&mut it, a)?),
                 "--index" => {
@@ -515,16 +537,25 @@ fn view_cmd(o: &Opts) -> Result<Reply, CliError> {
     match mode {
         "outline" => {
             let lines = view::outline(&mut doc)?;
+            if o.json {
+                return Ok(Reply::data(Value::Array(
+                    lines.into_iter().map(Value::String).collect(),
+                )));
+            }
             let text = if lines.is_empty() {
                 "(empty)".to_string()
             } else {
                 lines.join("\n")
             };
-            Ok(Reply::text(json!(lines), text))
+            Ok(Reply::text(Value::Null, text))
         }
         "text" => {
             let t = view::text(&mut doc)?;
-            Ok(Reply::text(json!(t), t))
+            Ok(if o.json {
+                Reply::data(Value::String(t))
+            } else {
+                Reply::text(Value::Null, t)
+            })
         }
         "json" | "inspect" | "tree" => Ok(Reply::data(doc.inspect()?)),
         other => Err(CliError::usage(format!("unknown view `{other}`"))
@@ -659,8 +690,13 @@ fn run_cmd(o: &Opts) -> Result<Reply, CliError> {
     }
     let result = doc.execute(&id, params)?;
     let saved = finish(o, &mut doc, &file)?;
-    let mut reply = Reply::data(json!({"command": id, "result": result, "saved": saved}));
-    reply.text = Some(pretty(&result));
+    let reply = if o.json {
+        let mut data = json!({"command": id, "saved": saved});
+        data["result"] = result;
+        Reply::data(data)
+    } else {
+        Reply::text(Value::Null, pretty(&result))
+    };
     Ok(match &saved {
         Some(p) => reply.note(format!("saved {}", p.display())),
         None if o.dry_run => reply.note("dry run: nothing written"),
@@ -700,60 +736,63 @@ fn batch_cmd(o: &Opts, input: &mut dyn Read) -> Result<Reply, CliError> {
         }
     };
     let items = parse_batch(&text)?;
+    drop(text);
     let mut doc = Doc::open(&file, o.password.as_deref())?;
+    let count = items.len();
     let mut results = Vec::new();
+    let mut lines = Vec::new();
     let mut failed = 0usize;
-    for (n, item) in items.iter().enumerate() {
+    let mut first_failure = None;
+    for (n, item) in items.into_iter().enumerate() {
+        let index = n + 1;
         let label = item.label();
         if failed > 0 && !o.keep_going {
-            results.push(json!({"index": n + 1, "command": label, "status": "skipped"}));
+            if o.json {
+                results.push(json!({"index":index,"command":label,"status":"skipped"}));
+            }
             continue;
         }
         match item.apply(&mut doc) {
-            Ok(v) => {
-                results.push(json!({"index": n + 1, "command": label, "status": "ok", "result": v}))
+            Ok(v) if o.json => {
+                let mut row = json!({"index":index,"command":label,"status":"ok"});
+                row["result"] = v;
+                results.push(row);
             }
+            Ok(v) => lines.push(format!("{index}. {label} ok{}", short_result(&v))),
             Err(e) => {
                 failed += 1;
-                results.push(json!({"index": n + 1, "command": label, "status": "failed", "error": e.to_json()}));
+                if o.json {
+                    let mut row = json!({"index":index,"command":label,"status":"failed"});
+                    row["error"] = e.to_json();
+                    results.push(row);
+                }
+                first_failure.get_or_insert((index, label, e));
             }
         }
     }
-    if failed > 0 {
-        let first = results
-            .iter()
-            .find(|r| r["status"] == "failed")
-            .cloned()
-            .unwrap_or_default();
+    if let Some((index, label, first)) = first_failure {
         let msg = format!(
-            "{failed} of {} commands failed; {} was not changed (first failure: command {} `{}`: {})",
-            items.len(),
+            "{failed} of {count} commands failed; {} was not changed (first failure: command {index} `{label}`: {})",
             file.display(),
-            first["index"],
-            first["command"].as_str().unwrap_or(""),
-            first["error"]["message"].as_str().unwrap_or("")
+            first.message
         );
         let mut e = CliError::new("batch_failed", msg);
-        if let Some(s) = first["error"]["suggestion"].as_str() {
-            e = e.suggest(s.to_string());
+        e.suggestion = first.suggestion;
+        if o.json {
+            let mut details = json!({});
+            details["results"] = Value::Array(results);
+            e.details = Some(details);
         }
-        e.details = Some(json!({"results": results}));
         return Err(e);
     }
     let saved = finish(o, &mut doc, &file)?;
-    let text = results
-        .iter()
-        .map(|r| {
-            format!(
-                "{}. {} ok{}",
-                r["index"],
-                r["command"].as_str().unwrap_or(""),
-                short_result(&r["result"])
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("\n");
-    let mut reply = Reply::text(json!({"results": results, "saved": saved}), text);
+    let mut reply = if o.json {
+        let mut data = json!({"saved":saved});
+        data["results"] = Value::Array(results);
+        Reply::data(data)
+    } else {
+        Reply::text(Value::Null, lines.join("\n"))
+    };
     if let Some(p) = &saved {
         reply = reply.note(format!("saved {}", p.display()));
     } else if o.dry_run {
@@ -762,18 +801,37 @@ fn batch_cmd(o: &Opts, input: &mut dyn Read) -> Result<Reply, CliError> {
     Ok(reply)
 }
 
+/// Text-mode batch replies show at most 120 Unicode characters per result.
+/// Stop serialization as soon as the preview is full, even for a huge sheet.
 fn short_result(v: &Value) -> String {
-    match v {
-        Value::Null => String::new(),
-        other => {
-            let s = other.to_string();
-            if s.chars().count() > 120 {
-                format!(": {}…", s.chars().take(120).collect::<String>())
-            } else {
-                format!(": {s}")
+    use std::fmt::{self, Write};
+    if v.is_null() {
+        return String::new();
+    }
+    struct Preview {
+        line: String,
+        left: usize,
+    }
+    impl Write for Preview {
+        fn write_str(&mut self, s: &str) -> fmt::Result {
+            for c in s.chars() {
+                if self.left == 0 {
+                    return Err(fmt::Error);
+                }
+                self.line.push(c);
+                self.left -= 1;
             }
+            Ok(())
         }
     }
+    let mut out = Preview {
+        line: ": ".into(),
+        left: 120,
+    };
+    if write!(out, "{v}").is_err() {
+        out.line.push('…');
+    }
+    out.line
 }
 
 /// One step of a batch.
@@ -800,21 +858,21 @@ impl Item {
             Item::Remove(p) => format!("remove {p}"),
         }
     }
-    fn apply(&self, doc: &mut Doc) -> Result<Value, CliError> {
+    fn apply(self, doc: &mut Doc) -> Result<Value, CliError> {
         match self {
             Item::Command(id, params) => {
-                check_deferred_command(doc.kind(), id, params)?;
-                doc.execute(id, params.clone())
+                check_deferred_command(doc.kind(), &id, &params)?;
+                doc.execute(&id, params)
             }
-            Item::Get(p) => view::get(doc, p),
-            Item::Set(p, props) => edit::set(doc, p, props),
+            Item::Get(p) => view::get(doc, &p),
+            Item::Set(p, props) => edit::set(doc, &p, &props),
             Item::Add {
                 parent,
                 kind,
                 at,
                 props,
-            } => edit::add(doc, parent, kind, at, props),
-            Item::Remove(p) => edit::remove(doc, p),
+            } => edit::add(doc, &parent, &kind, &at, &props),
+            Item::Remove(p) => edit::remove(doc, &p),
         }
     }
 }
@@ -855,10 +913,23 @@ fn parse_batch(text: &str) -> Result<Vec<Item>, CliError> {
             let bad = |what: &str| {
                 CliError::new("invalid_params", format!("batch item {}: {what}", n + 1))
             };
-            let props = || -> Result<Map<String, Value>, CliError> {
-                match item.get("props") {
+            let Value::Object(mut item) = item else {
+                return Err(bad("expected an object with one command"));
+            };
+            if ["command", "op", "get", "set", "remove", "add"]
+                .iter()
+                .filter(|k| item.contains_key(**k))
+                .count()
+                != 1
+            {
+                return Err(bad(
+                    "give exactly one of `command`, `get`, `set`, `add` or `remove`",
+                ));
+            }
+            let props = |mut item: Map<String, Value>| -> Result<Map<String, Value>, CliError> {
+                match item.remove("props") {
                     None => Ok(Map::new()),
-                    Some(Value::Object(m)) => Ok(m.clone()),
+                    Some(Value::Object(m)) => Ok(m),
                     Some(_) => Err(bad("`props` must be an object")),
                 }
             };
@@ -866,7 +937,7 @@ fn parse_batch(text: &str) -> Result<Vec<Item>, CliError> {
                 return Ok(Item::Get(p.into()));
             }
             if let Some(p) = item.get("set").and_then(Value::as_str) {
-                return Ok(Item::Set(p.into(), props()?));
+                return Ok(Item::Set(p.into(), props(item)?));
             }
             if let Some(p) = item.get("remove").and_then(Value::as_str) {
                 return Ok(Item::Remove(p.into()));
@@ -877,37 +948,42 @@ fn parse_batch(text: &str) -> Result<Vec<Item>, CliError> {
                     .and_then(Value::as_str)
                     .ok_or_else(|| bad("`add` needs a `type`"))?
                     .to_ascii_lowercase();
-                let at = if let Some(a) = item.get("after").and_then(Value::as_str) {
-                    edit::Position::After(a.into())
-                } else if let Some(b) = item.get("before").and_then(Value::as_str) {
-                    edit::Position::Before(b.into())
-                } else if let Some(i) = item
-                    .get("index")
-                    .and_then(Value::as_u64)
-                    .filter(|i| *i >= 1)
-                {
-                    edit::Position::Index(i as usize)
-                } else {
-                    edit::Position::End
+                let at = match (item.get("after"), item.get("before"), item.get("index")) {
+                    (None, None, None) => edit::Position::End,
+                    (Some(Value::String(a)), None, None) => edit::Position::After(a.clone()),
+                    (None, Some(Value::String(b)), None) => edit::Position::Before(b.clone()),
+                    (None, None, Some(i)) => {
+                        let n = i
+                            .as_u64()
+                            .and_then(|n| usize::try_from(n).ok())
+                            .filter(|n| *n > 0)
+                            .ok_or_else(|| bad("`index` must be a positive whole number"))?;
+                        edit::Position::Index(n)
+                    }
+                    _ => {
+                        return Err(bad(
+                            "use one `after` or `before` path, or a positive `index`",
+                        ));
+                    }
                 };
                 return Ok(Item::Add {
                     parent: p.into(),
                     kind,
                     at,
-                    props: props()?,
+                    props: props(item)?,
                 });
             }
-            let id = item
-                .get("command")
-                .or_else(|| item.get("op"))
-                .and_then(Value::as_str)
-                .ok_or_else(|| bad("give `command`, `get`, `set`, `add` or `remove`"))?;
+            let Some(Value::String(id)) = item.remove("command").or_else(|| item.remove("op"))
+            else {
+                return Err(bad(
+                    "give `command`, `get`, `set`, `add` or `remove` as text",
+                ));
+            };
             let params = item
-                .get("params")
-                .or_else(|| item.get("args"))
-                .cloned()
-                .unwrap_or(json!({}));
-            Ok(Item::Command(id.to_string(), params))
+                .remove("params")
+                .or_else(|| item.remove("args"))
+                .unwrap_or_else(|| json!({}));
+            Ok(Item::Command(id, params))
         })
         .collect()
 }

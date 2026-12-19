@@ -382,16 +382,10 @@ impl Doc {
             Doc::Sheet(s) => s.active().is_some_and(|d| d.is_dirty()),
             Doc::Slides(s) => s.active().is_some_and(|d| d.is_dirty()),
             Doc::Pdf { automation, id } => automation
-                .call("doc_list", &json!({}))
-                .ok()
-                .map(pdf_value)
-                .and_then(|v| v.get("documents").and_then(Value::as_array).cloned())
-                .is_some_and(|docs| {
-                    docs.iter().any(|d| {
-                        d.get("doc").and_then(Value::as_u64) == Some(*id)
-                            && d.get("dirty") == Some(&json!(true))
-                    })
-                }),
+                .session()
+                .docs()
+                .iter()
+                .any(|d| d.id.0 == *id && d.dirty),
         }
     }
 
@@ -528,7 +522,21 @@ impl Doc {
     /// The engine's full structure dump.
     pub fn inspect(&mut self) -> Result<Value, CliError> {
         match self {
-            Doc::Word(s) => s.run("document.inspect", &json!({})).map_err(engine),
+            Doc::Word(s) => {
+                let mut tree = s.run("document.inspect", &json!({})).map_err(engine)?;
+                // Preserve layout and other metadata but complete the engine's bounded preview.
+                if let Some(blocks) = tree["blocks"].as_array_mut() {
+                    blocks.extend(
+                        s.doc
+                            .body
+                            .iter()
+                            .enumerate()
+                            .skip(blocks.len())
+                            .map(|(i, b)| crate::view::word::describe(i, b)),
+                    );
+                }
+                Ok(tree)
+            }
             Doc::Sheet(s) => s
                 .execute_headless("document.inspect", json!({}))
                 .map_err(engine),

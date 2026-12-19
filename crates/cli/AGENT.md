@@ -68,6 +68,18 @@ A batch is a JSON list of steps, any mix of `{"set": "<path>", "props": {…}}`,
 | presentation | `/slide[N]`, `/slide[N]/shape[M]`, `shape[@id=ID]`, `shape[@name=Title 1]` | slide (layout, title, shapes, notes), shape |
 | PDF | `/page[N]` | page size, rotation and text |
 
+Each batch item has one operation. Choose at most one insertion position
+(`after` or `before` with a sibling path, or a positive integer `index`). Positions refer
+to the current document after the earlier steps. A sheet can be anchored by
+name or by index. Use `x` and `y` for text on a slide or PDF page.
+
+For large files, use the smallest path you need. Paragraph and table paths
+reach the entire body, including blocks beyond the engine's inspection preview.
+A single cell works even when the sheet's used rectangle exceeds the 1,000,000
+cell limit for one read. Request smaller ranges to read the values in chunks.
+Use the shape index or ID when names are duplicated. An empty step, a trailing
+slash or an invalid selector fails before the change.
+
 ## Properties for set / add
 
 | Node | Properties |

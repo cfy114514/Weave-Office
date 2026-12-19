@@ -42,6 +42,11 @@ fn err(dir: &Path, args: &[&str], input: &str) -> (i32, Value) {
 #[test]
 fn verbs_run_the_cli_but_files_named_like_verbs_open_the_app() {
     assert!(is_cli(&[OsString::from("view"), OsString::from("a.docx")]));
+    assert!(is_cli(&[
+        OsString::from("--json"),
+        OsString::from("view"),
+        OsString::from("a.docx")
+    ]));
     assert!(!is_cli(&[OsString::from("a.docx")]));
     assert!(!is_cli(&[]));
     assert!(!is_cli(&[OsString::from("--smoke-startup")]));
@@ -1003,4 +1008,378 @@ fn document_text_goes_in_as_typed() {
         [first["text"].clone(), second["text"].clone()].contains(&json!("a")),
         "{first:#} {second:#}"
     );
+}
+
+#[test]
+fn path_edits_on_a_sparse_sheet_never_read_its_used_rectangle() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    ok(d, &["create", "wide.xlsx"]);
+    ok(d, &["run", "wide.xlsx", "cell.set", "cell=A1", "input=9"]);
+    ok(
+        d,
+        &["run", "wide.xlsx", "cell.set", "cell=Z50000", "input=99"],
+    );
+    // The whole sheet read is deliberately bounded. Single-cell operations must still work.
+    assert!(
+        err(d, &["get", "wide.xlsx", "/Sheet1"], "").1["message"]
+            .as_str()
+            .unwrap()
+            .contains("1,000,000")
+    );
+    let items = r#"[{"set":"/sheet[1]/A1","props":{"value":42}},
+        {"set":"/SHEET1","props":{"name":"New name"}},
+        {"get":"/New name/Z50000"},
+        {"set":"/sheet[1]/B1:C1","props":{"values":[["左","右"]]}},
+        {"remove":"/New name/Z50000"}]"#;
+    let (status, reply) = cli(d, &["batch", "wide.xlsx"], items);
+    assert_eq!(status, 0, "{reply}");
+    assert_eq!(reply["data"]["results"][2]["result"]["value"], 99.0);
+    assert_eq!(
+        ok(d, &["get", "wide.xlsx", "/new name/a1:c1"])["values"],
+        json!([[42.0, "左", "右"]])
+    );
+    assert!(ok(d, &["get", "wide.xlsx", "/sheet[1]/Z50000"])["value"].is_null());
+    assert_eq!(
+        err(d, &["get", "wide.xlsx", "/Sheet1"], "").1["candidates"],
+        json!(["New name"])
+    );
+}
+
+#[test]
+fn path_edits_reach_the_real_end_of_long_word_documents() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let text = (1..=2030)
+        .map(|i| format!("第 {i} 段"))
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(d.join("source.txt"), &text).unwrap();
+    ok(d, &["export", "source.txt", "long.docx"]);
+    assert_eq!(
+        ok(d, &["get", "long.docx", "/body/p[2001]"])["text"],
+        "第 2001 段"
+    );
+    let steps = r#"[{"set":"/body/block[2030]","props":{"text":"新结尾","bold":true}},
+        {"add":"/body","type":"paragraph","props":{"text":"追加内容"}},
+        {"add":"/body","type":"paragraph","before":"/body/p[2029]","props":{"text":"插入内容"}},
+        {"remove":"/body/p[2003]"},
+        {"get":"/body/paragraph[2031]"}]"#;
+    let (status, value) = cli(d, &["batch", "long.docx"], steps);
+    assert_eq!(status, 0, "{value}");
+    let results = &value["data"]["results"];
+    assert_eq!(results[1]["result"]["path"], "/body/p[2031]");
+    assert_eq!(results[4]["result"]["text"], "追加内容");
+    let full = ok(d, &["view", "long.docx", "json"]);
+    let body = ok(d, &["get", "long.docx", "/body"]);
+    assert_eq!(body["blocks"], full["blocks"]);
+    let blocks = body["blocks"].as_array().unwrap();
+    assert_eq!(blocks.len(), 2031);
+    for (index, expected) in [
+        (1999, "第 2000 段"),
+        (2002, "第 2004 段"),
+        (2027, "插入内容"),
+        (2028, "第 2029 段"),
+        (2029, "新结尾"),
+        (2030, "追加内容"),
+    ] {
+        assert_eq!(blocks[index]["text"], expected, "at {index}");
+    }
+    assert_eq!(blocks[2029]["runs"][0]["props"]["bold"], true);
+    let lines = ok(d, &["view", "long.docx", "outline"]);
+    assert_eq!(lines.as_array().unwrap().len(), 2031);
+    assert!(lines[2030].as_str().unwrap().contains("追加内容"));
+    assert_eq!(
+        err(d, &["get", "long.docx", "/body/p[2032]"], "").1["code"],
+        "not_found"
+    );
+}
+
+#[test]
+fn path_reads_keep_the_word_engine_block_schema() {
+    let mut doc = Doc::blank(Kind::Word, None).unwrap();
+    for (command, params) in [
+        ("para.heading1", json!({})),
+        ("text.insert", json!({"text":"有样式 • text"})),
+        ("text.newParagraph", json!({})),
+        ("format.bold", json!({"value":true})),
+        ("text.insert", json!({"text":"Bold 🐈"})),
+        ("insert.table", json!({"rows":2,"cols":3})),
+    ] {
+        doc.execute(command, params).unwrap();
+    }
+    let inspect = doc.execute("document.inspect", json!({})).unwrap();
+    let body = view::get(&mut doc, "/body").unwrap();
+    assert_eq!(body["blocks"], inspect["blocks"]);
+    for (i, b) in inspect["blocks"].as_array().unwrap().iter().enumerate() {
+        let path = format!("/body/block[{}]", i + 1);
+        let mut got = view::get(&mut doc, &path).unwrap();
+        assert_eq!(got.as_object_mut().unwrap().remove("path").unwrap(), path);
+        assert_eq!(&got, b);
+    }
+}
+
+#[test]
+fn path_errors_do_not_silently_edit_a_different_node() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    for file in ["s.xlsx", "r.docx", "p.pptx", "a.pdf"] {
+        ok(d, &["create", file]);
+        let before = std::fs::read(d.join(file)).unwrap();
+        let error = err(d, &["set", file, "/", "value=1"], "").1;
+        assert_eq!(error["code"], "invalid_path", "{file}: {error}");
+        assert_eq!(before, std::fs::read(d.join(file)).unwrap());
+    }
+    ok(d, &["set", "s.xlsx", "/Sheet1/A1", "value=77"]);
+    let before = std::fs::read(d.join("s.xlsx")).unwrap();
+    for path in [
+        "/Fake[1]/A1",
+        "/Sheet1[@name=other]/A1",
+        "/Sheet1/A1[3]",
+        "/Sheet1/A1/ignored",
+        "/Sheet1/A1:B2,C1",
+        "/Sheet1/Sheet1!A1",
+    ] {
+        for args in [
+            &["set", "s.xlsx", path, "value=42"][..],
+            &["remove", "s.xlsx", path],
+            &["get", "s.xlsx", path],
+        ] {
+            assert_eq!(err(d, args, "").1["code"], "invalid_path", "{args:?}");
+            assert_eq!(before, std::fs::read(d.join("s.xlsx")).unwrap());
+        }
+    }
+    let (_, fail) = err(
+        d,
+        &["batch", "s.xlsx"],
+        r#"[{"set":"/Sheet1/A1","props":{"value":10}},{"remove":"/Sheet1/A1/extra"}]"#,
+    );
+    assert_eq!(fail["code"], "batch_failed");
+    assert_eq!(before, std::fs::read(d.join("s.xlsx")).unwrap());
+    for args in [
+        &["get", "r.docx", "/body[2]/p[1]"][..],
+        &[
+            "add",
+            "r.docx",
+            "/body[2]",
+            "--type",
+            "paragraph",
+            "text=Oops",
+        ],
+        &[
+            "add",
+            "a.pdf",
+            "/",
+            "--type",
+            "page",
+            "--after",
+            "/slide[1]",
+        ],
+        &[
+            "add",
+            "p.pptx",
+            "/",
+            "--type",
+            "slide",
+            "--before",
+            "/slide[1]/shape[1]",
+        ],
+    ] {
+        assert_eq!(err(d, args, "").1["code"], "invalid_path", "{args:?}");
+    }
+}
+
+#[test]
+fn path_shape_detail_is_for_the_addressed_slide_and_keeps_selection() {
+    let mut doc = Doc::blank(Kind::Slides, None).unwrap();
+    doc.execute(
+        "slide.new",
+        json!({"layout":"titleAndContent","title":"Slide two"}),
+    )
+    .unwrap();
+    doc.execute("slide.go", json!({"index":0})).unwrap();
+    let selection = doc.inspect().unwrap()["selection"].clone();
+    let summary = view::get(&mut doc, "/slide[2]/shape[1]").unwrap();
+    assert_eq!(summary["text"], "Slide two");
+    assert_eq!(summary["detail"]["id"], summary["id"]);
+    assert_eq!(selection, doc.inspect().unwrap()["selection"]);
+    let name = summary["name"].as_str().unwrap();
+    let reply = edit::set(
+        &mut doc,
+        &format!("/slide[2]/shape[@name={name}]"),
+        json!({"name":"Renamed"}).as_object().unwrap(),
+    )
+    .unwrap();
+    assert_eq!(reply["node"]["name"], "Renamed");
+    assert_eq!(reply["node"]["id"], summary["id"]);
+}
+
+#[test]
+fn partial_shape_moves_preserve_the_other_coordinates_after_reopen() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    ok(d, &["create", "p.pptx"]);
+    let added = ok(
+        d,
+        &[
+            "add",
+            "p.pptx",
+            "/slide[1]",
+            "--type",
+            "textbox",
+            "text=原文",
+            "x=100",
+            "y=330",
+            "w=250",
+            "h=40",
+        ],
+    );
+    let path = added["path"].as_str().unwrap();
+    let mut expected = ok(d, &["get", "p.pptx", path])["box"].clone();
+    assert!(
+        expected
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|v| v.as_f64().unwrap() > 0.0)
+    );
+    for (index, property) in ["x=120", "y=280", "w=190", "h=55"].iter().enumerate() {
+        let new_value = property[2..].parse::<f64>().unwrap();
+        expected[index] = json!(new_value);
+        let result = ok(d, &["set", "p.pptx", path, property]);
+        assert_eq!(result["node"]["box"], expected);
+        let reopened = ok(d, &["get", "p.pptx", path]);
+        assert_eq!(reopened["box"], expected);
+        assert_eq!(reopened["text"], "原文");
+    }
+}
+
+#[test]
+fn paths_preserve_page_metadata_and_resolve_live_sheet_anchors() {
+    let mut doc = Doc::blank(Kind::Pdf, None).unwrap();
+    for _ in 0..2 {
+        edit::add(
+            &mut doc,
+            "/",
+            "page",
+            &edit::Position::Before("/page[1]".into()),
+            &serde_json::Map::new(),
+        )
+        .unwrap();
+    }
+    let expected = doc.inspect().unwrap()["pages"][2].clone();
+    let mut single = view::get(&mut doc, "/page[3]").unwrap();
+    assert_eq!(
+        single.as_object_mut().unwrap().remove("path").unwrap(),
+        "/page[3]"
+    );
+    assert!(single.as_object_mut().unwrap().remove("text").is_some());
+    assert_eq!(single, expected);
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    ok(d, &["create", "s.xlsx"]);
+    let batch = r#"[{"add":"/","type":"sheet","props":{"name":"Last"}},
+        {"add":"/","type":"sheet","before":"/Last","props":{"name":"Mid"}},
+        {"add":"/","type":"sheet","after":"/sheet[1]","props":{"name":"Next"}},
+        {"add":"/","type":"sheet","index":1,"props":{"name":"First"}},
+        {"add":"/","type":"sheet","props":{"name":"End"}}]"#;
+    let (code, value) = cli(d, &["batch", "s.xlsx"], batch);
+    assert_eq!(code, 0, "{value}");
+    let root = ok(d, &["get", "s.xlsx", "/"]);
+    let names: Vec<_> = root["sheets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["First", "Sheet1", "Next", "Mid", "Last", "End"]);
+    let before = std::fs::read(d.join("s.xlsx")).unwrap();
+    for anchor in [
+        "/First/A1",
+        "/First/",
+        "//sheet[1]",
+        "/sheet[42]",
+        "/sheet[1]/A1/extra",
+    ] {
+        err(
+            d,
+            &["add", "s.xlsx", "/", "--type", "sheet", "--before", anchor],
+            "",
+        );
+        assert_eq!(before, std::fs::read(d.join("s.xlsx")).unwrap());
+    }
+}
+
+#[test]
+fn invalid_or_conflicting_batch_positions_do_not_default_to_append() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    ok(d, &["create", "s.xlsx"]);
+    let before = std::fs::read(d.join("s.xlsx")).unwrap();
+    for payload in [
+        r#"[{"add":"/","type":"sheet","index":0}]"#,
+        r#"[{"add":"/","type":"sheet","index":"bad"}]"#,
+        r#"[{"add":"/","type":"sheet","index":2.5}]"#,
+        r#"[{"add":"/","type":"sheet","before":1}]"#,
+        r#"[{"add":"/","type":"sheet","after":null}]"#,
+        r#"[{"add":"/","type":"sheet","after":"/Sheet1","index":1}]"#,
+        r#"[{"remove":"/Sheet1/A1","set":"/Sheet1/B1","props":{"value":23}}]"#,
+        r#"[{"set":"/Sheet1/B1","props":{"value":25},"command":"file.info"}]"#,
+    ] {
+        assert_eq!(
+            err(d, &["batch", "s.xlsx"], payload).1["code"],
+            "invalid_params",
+            "{payload}"
+        );
+        assert_eq!(before, std::fs::read(d.join("s.xlsx")).unwrap());
+    }
+    assert_eq!(
+        err(
+            d,
+            &[
+                "add", "s.xlsx", "/", "--type", "sheet", "--after", "/Sheet1", "--index", "1"
+            ],
+            ""
+        )
+        .1["code"],
+        "usage"
+    );
+    assert_eq!(before, std::fs::read(d.join("s.xlsx")).unwrap());
+}
+
+#[test]
+fn text_batch_preview_stops_at_unicode_boundaries_without_changing_json() {
+    assert_eq!(short_result(&Value::Null), "");
+    for v in [
+        json!(false),
+        json!("🙂".repeat(118)),
+        json!("你好".repeat(300)),
+        json!({"cells":vec!["\n🐱";1024]}),
+    ] {
+        let line = v.to_string();
+        let expected = if line.chars().count() > 120 {
+            format!(": {}…", line.chars().take(120).collect::<String>())
+        } else {
+            format!(": {line}")
+        };
+        assert_eq!(short_result(&v), expected);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    ok(d, &["create", "s.xlsx"]);
+    let long = "a文🙂".repeat(100);
+    let payload =
+        json!([{"set":"/Sheet1/A1","props":{"value":long}},{"get":"/Sheet1/A1"}]).to_string();
+    let args = [
+        "batch".into(),
+        d.join("s.xlsx").to_string_lossy().into_owned(),
+        "--dry-run".into(),
+    ];
+    let out = run(&args, &mut payload.as_bytes());
+    assert_eq!(out.code, 0);
+    assert!(out.stdout.lines().all(|line| line.ends_with('…')));
+    let (code, reply) = cli(d, &["batch", "s.xlsx", "--dry-run"], &payload);
+    assert_eq!(code, 0);
+    assert_eq!(reply["data"]["results"][1]["result"]["value"], long);
+    assert_eq!(reply["notes"][0], "dry run: nothing written");
 }
