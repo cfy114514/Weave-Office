@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
-use engines::{Doc, Kind, check_deferred_command};
+use engines::{Doc, Kind, Output, check_deferred_command};
 use error::CliError;
 
 /// The verbs the CLI answers. `weave-office <verb>` runs the CLI instead of the app.
@@ -60,7 +60,7 @@ Discovering
 Options
   --json          Answer in JSON: {\"ok\":true,\"data\":…} or {\"ok\":false,\"error\":{code,message,suggestion}}
   --out FILE      set/add/remove/run/batch: save to FILE instead of changing the original
-  --dry-run       Run edits without saving. For create/export, check paths only
+  --dry-run       Run edits without saving. Check output paths and formats
   --keep-going    batch: run every command even after one fails (still writes nothing on failure)
   --save          run/batch: write the file even when the commands changed nothing
   --password PW   Open a password-protected file
@@ -432,9 +432,10 @@ fn dispatch(o: &Opts, input: &mut dyn Read) -> Result<Reply, CliError> {
             let mut doc = open(o, 1)?;
             let target = save::check_copy(source, &out)?;
             if o.dry_run {
+                doc.kind().output_extension(&out, Output::Export)?;
                 return Ok(
                     Reply::text(json!({"output":out, "dry_run":true}), String::new())
-                        .note("dry run: checked paths, no export performed"),
+                        .note("dry run: checked paths and format, no export performed"),
                 );
             }
             let r = target.export(&mut doc, o.page)?;
@@ -493,6 +494,7 @@ fn create(o: &Opts) -> Result<Reply, CliError> {
     let kind = Kind::from_path(&file)?;
     let mut doc = Doc::blank(kind, o.template.as_deref())?;
     if o.dry_run {
+        kind.output_extension(&file, Output::Save)?;
         return Ok(Reply::text(
             json!({"file":file, "kind":kind.name(), "dry_run":true}),
             String::new(),
@@ -668,14 +670,16 @@ fn run_cmd(o: &Opts) -> Result<Reply, CliError> {
 
 /// Save after `run`/`batch`: to `--out`, or in place when something changed (or `--save`).
 fn finish(o: &Opts, doc: &mut Doc, file: &Path) -> Result<Option<PathBuf>, CliError> {
-    if o.dry_run {
-        return Ok(None);
-    }
     if let Some(out) = &o.out {
-        save::check_copy(file, out)?.save(doc)?;
+        let target = save::check_copy(file, out)?;
+        if o.dry_run {
+            doc.kind().output_extension(out, Output::Save)?;
+            return Ok(None);
+        }
+        target.save(doc)?;
         return Ok(Some(out.clone()));
     }
-    if o.save || doc.dirty() {
+    if !o.dry_run && (o.save || doc.dirty()) {
         save::save_doc(doc, file)?;
         return Ok(Some(file.to_path_buf()));
     }

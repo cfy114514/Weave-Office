@@ -141,7 +141,7 @@ jobs:
         with:
           name: package-windows-${{ matrix.arch }}
           path: ${{ runner.temp }}/packages
-      - name: Install, create a document and uninstall on the disposable Windows runner
+      - name: Install, check document and spreadsheet output, and uninstall
         shell: pwsh
         run: |
           $installer = Get-Item "$env:RUNNER_TEMP\packages\*.exe"
@@ -151,9 +151,14 @@ jobs:
           if ($process.ExitCode -ne 0) { throw "Installation failed" }
           $app = Join-Path $dir 'weave-office.exe'
           $doc = Join-Path $env:RUNNER_TEMP 'example.docx'
+          function Invoke-WeaveCli([string[]]$Arguments, [int]$ExpectedExit = 0) {
+            $result = Start-Process $app -ArgumentList $Arguments -WorkingDirectory $env:RUNNER_TEMP -Wait -PassThru
+            if ($result.ExitCode -ne $ExpectedExit) {
+              throw "weave-office $Arguments returned $($result.ExitCode), expected $ExpectedExit"
+            }
+          }
           if (!(Test-Path "$dir\licenses\WEAVE-OFFICE-LICENSE.txt")) { throw "Missing licenses" }
-          $process = Start-Process $app -ArgumentList @('create', ('"' + $doc + '"')) -Wait -PassThru
-          if ($process.ExitCode -ne 0 -or !(Test-Path $doc)) { throw "Document creation failed" }
+          Invoke-WeaveCli -Arguments @('create', ('"' + $doc + '"'))
           $zip = [System.IO.Compression.ZipFile]::OpenRead($doc)
           try {
             if (!$zip.GetEntry('word/document.xml') -or !$zip.GetEntry('[Content_Types].xml')) {
@@ -162,6 +167,15 @@ jobs:
           } finally {
             $zip.Dispose()
           }
+          Invoke-WeaveCli -Arguments @('create', '示例.xlsx')
+          Invoke-WeaveCli -Arguments @('run', '示例.xlsx', 'cell.set', 'cell=A1', 'input=42')
+          Invoke-WeaveCli -Arguments @('export', '示例.xlsx', 'result.csv')
+          $csv = Join-Path $env:RUNNER_TEMP 'result.csv'
+          if ([System.IO.File]::ReadAllText($csv).Trim() -ne '42') { throw "Incorrect cell value" }
+          $csvHash = (Get-FileHash $csv).Hash
+          Invoke-WeaveCli -Arguments @('create', 'note.pdf')
+          Invoke-WeaveCli -Arguments @('export', 'note.pdf', 'result.csv') -ExpectedExit 1
+          if ((Get-FileHash $csv).Hash -ne $csvHash) { throw "Failed export changed the CSV" }
           $hash = (Get-FileHash $doc).Hash
           $process = Start-Process "$dir\Uninstall.exe" -ArgumentList @('/S', "_?=$dir") -Wait -PassThru
           if ($process.ExitCode -ne 0 -or (Test-Path $app) -or (Get-FileHash $doc).Hash -ne $hash) {

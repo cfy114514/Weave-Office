@@ -24,6 +24,12 @@ pub enum Kind {
     Pdf,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Output {
+    Save,
+    Export,
+}
+
 impl Kind {
     pub const ALL: [Kind; 4] = [Kind::Word, Kind::Sheet, Kind::Slides, Kind::Pdf];
 
@@ -53,11 +59,89 @@ impl Kind {
         Some(match ext {
             "docx" | "docm" | "dotx" | "doc" | "odt" | "rtf" | "md" | "markdown" | "txt"
             | "text" | "html" | "htm" | "tex" | "json" => Kind::Word,
-            "xlsx" | "xlsm" | "xltx" | "xls" | "ods" | "csv" | "tsv" => Kind::Sheet,
-            "pptx" | "pptm" | "potx" | "ppt" | "odp" => Kind::Slides,
+            "xlsx" | "xlsm" | "xltx" | "xltm" | "xls" | "ods" | "csv" | "tsv" => Kind::Sheet,
+            "pptx" | "pptm" | "potx" | "ppsx" | "deckcraft" | "ppt" | "odp" => Kind::Slides,
             "pdf" => Kind::Pdf,
             _ => return None,
         })
+    }
+
+    /// Some engines silently write their native format under an unknown extension.
+    /// Check the requested operation before touching an existing destination.
+    pub(crate) fn output_extension(self, path: &Path, mode: Output) -> Result<String, CliError> {
+        use gridcraft_engine::io::FileKind;
+        let ext = path
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        let export = mode == Output::Export;
+        let supported = match self {
+            Kind::Word => {
+                wordcraft_engine::io::SAVE_EXTS.contains(&ext.as_str())
+                    || matches!(
+                        ext.as_str(),
+                        "text" | "markdown" | "htm" | "xhtml" | "latex" | "ltx"
+                    )
+            }
+            Kind::Sheet => {
+                ext == "pdf"
+                    || matches!(
+                        FileKind::from_path(&path.to_string_lossy()),
+                        Some(
+                            FileKind::Xlsx
+                                | FileKind::Csv
+                                | FileKind::Tsv
+                                | FileKind::Json
+                                | FileKind::Html
+                        )
+                    )
+            }
+            Kind::Slides => {
+                match deckcraft_engine::cmd::file::writable_format_for_path(&path.to_string_lossy())
+                {
+                    Some("png" | "jpeg") => export,
+                    Some(_) => true,
+                    None => false,
+                }
+            }
+            Kind::Pdf => {
+                ext == "pdf"
+                    || export
+                        && matches!(
+                            ext.as_str(),
+                            "png"
+                                | "txt"
+                                | "text"
+                                | "docx"
+                                | "pptx"
+                                | "rtf"
+                                | "html"
+                                | "htm"
+                                | "md"
+                                | "markdown"
+                        )
+            }
+        };
+        if supported {
+            return Ok(ext);
+        }
+        Err(CliError::new(
+            "unsupported_format",
+            format!(
+                "{}: unsupported {} output format",
+                path.display(),
+                self.name()
+            ),
+        )
+        .suggest(match self {
+            Kind::Word => "save as .docx, .odt, .rtf, .md, .txt, .html or .pdf",
+            Kind::Sheet => "save as .xlsx, .csv, .tsv, .json, .html or .pdf",
+            Kind::Slides => "save as .pptx or .pdf, or use export for .png and .jpg",
+            Kind::Pdf => {
+                "save as .pdf, or use export for .png, .txt, .docx, .pptx, .rtf, .html or .md"
+            }
+        }))
     }
 
     /// A kind named on the command line: `word`, `docx`, `excel`, `ppt`, …
@@ -314,6 +398,7 @@ impl Doc {
     /// Write the document to `path`, in the format its extension names. The caller makes the
     /// write atomic (`crate::save`).
     pub fn write(&mut self, path: &Path) -> Result<(), CliError> {
+        self.kind().output_extension(path, Output::Save)?;
         let text = path.to_string_lossy().into_owned();
         match self {
             Doc::Word(s) => s
@@ -348,12 +433,7 @@ impl Doc {
         page: Option<u64>,
     ) -> Result<Value, CliError> {
         let text = path.to_string_lossy().into_owned();
-        let ext = path
-            .extension()
-            .and_then(|e| e.to_str())
-            .map(str::to_ascii_lowercase)
-            .unwrap_or_default();
-        let picture = matches!(ext.as_str(), "png" | "jpg" | "jpeg" | "svg");
+        let ext = self.kind().output_extension(path, Output::Export)?;
         match self {
             Doc::Word(s) if ext == "png" => s
                 .run(
@@ -374,6 +454,7 @@ impl Doc {
             }
             Doc::Slides(s) => {
                 let mut params = json!({"path": text});
+                let picture = matches!(ext.as_str(), "png" | "jpg" | "jpeg");
                 if picture {
                     params["slide"] = json!(page.unwrap_or(1).saturating_sub(1));
                 }
@@ -409,7 +490,7 @@ impl Doc {
                     let body = pdf_text(&v);
                     std::fs::write(path, body)?;
                     Ok(json!({"path": text}))
-                } else if matches!(ext.as_str(), "docx" | "xlsx" | "pptx" | "rtf") {
+                } else if ext != "pdf" {
                     let v = automation
                         .call("doc_export_office", &json!({"doc": *id, "path": text}))
                         .map_err(pdf_error)?;

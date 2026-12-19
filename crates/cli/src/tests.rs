@@ -387,6 +387,192 @@ fn dry_runs_and_failed_batches_cannot_publish_engine_writes() {
 }
 
 #[test]
+fn output_formats_reject_silent_fallbacks_and_keep_existing_destinations() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    for input in ["slides.pptx", "note.pdf", "book.xlsx", "word.docx"] {
+        ok(d, &["create", input]);
+    }
+    for (source, output) in [
+        ("slides.pptx", "vector.svg"),
+        ("slides.pptx", "other.odp"),
+        ("slides.pptx", "legacy.ppt"),
+        ("slides.pptx", "report.docx"),
+        ("note.pdf", "photo.jpg"),
+        ("note.pdf", "data.csv"),
+        ("note.pdf", "table.xlsx"),
+        ("note.pdf", "no-extension"),
+        ("book.xlsx", "import-only.ods"),
+        ("word.docx", "legacy.doc"),
+    ] {
+        let path = d.join(output);
+        std::fs::write(&path, b"keep this").unwrap();
+        let name = path.to_str().unwrap();
+        for args in [
+            vec!["export", source, name],
+            vec!["export", source, name, "--dry-run"],
+        ] {
+            let (_, error) = err(d, &args, "");
+            assert_eq!(error["code"], "unsupported_format", "{args:?}: {error}");
+            assert_eq!(std::fs::read(&path).unwrap(), b"keep this");
+        }
+    }
+    for args in [
+        &["create", "new.odp"][..],
+        &["create", "new.pptm", "--dry-run"],
+        &[
+            "run",
+            "note.pdf",
+            "page_add_text",
+            "text=test",
+            "page=1",
+            "at:=[72,72]",
+            "--out",
+            "wrong.txt",
+        ],
+        &[
+            "run",
+            "slides.pptx",
+            "slide.new",
+            "title=Example",
+            "--out",
+            "wrong.docx",
+        ],
+        &[
+            "run",
+            "slides.pptx",
+            "slide.new",
+            "--out",
+            "wrong.jpg",
+            "--dry-run",
+        ],
+    ] {
+        assert_eq!(err(d, args, "").1["code"], "unsupported_format");
+    }
+    for name in ["new.odp", "new.pptm", "wrong.txt", "wrong.docx"] {
+        assert!(!d.join(name).exists());
+    }
+}
+
+#[test]
+fn output_formats_reopen_exported_workbooks_and_presentations() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    ok(d, &["create", "book.xlsx"]);
+    ok(d, &["run", "book.xlsx", "cell.set", "cell=A1", "input=42"]);
+    ok(d, &["export", "book.xlsx", "template.XLTM"]);
+    assert_eq!(
+        ok(d, &["get", "template.XLTM", "/Sheet1/A1"])["value"],
+        42.0
+    );
+    ok(d, &["create", "deck.pptx"]);
+    ok(d, &["run", "deck.pptx", "slide.new", "title=Slides"]);
+    for file in ["show.PPSX", "native.deckcraft"] {
+        ok(d, &["export", "deck.pptx", file]);
+        let text = ok(d, &["view", file, "text"]);
+        assert!(text.as_str().unwrap().contains("Slides"));
+    }
+}
+
+#[test]
+fn output_formats_route_pdf_html_and_markdown_to_the_converter() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    ok(d, &["create", "input.pdf"]);
+    ok(
+        d,
+        &[
+            "run",
+            "input.pdf",
+            "page_add_text",
+            "page=1",
+            "text=Invoice",
+            "at:=[72,72]",
+        ],
+    );
+    for name in ["page.MD", "page.HTML", "page.markdown", "page.htm"] {
+        let result = ok(d, &["export", "input.pdf", name]);
+        assert_eq!(result["result"]["path"], result["output"]);
+        let text = std::fs::read_to_string(d.join(name)).unwrap();
+        assert!(text.contains("Invoice"), "{name}: {text}");
+        assert!(!text.starts_with("%PDF-"));
+    }
+}
+
+#[test]
+fn workbook_links_are_relative_to_the_published_file_in_save_and_export() {
+    use std::io::{Read, Write};
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    std::fs::create_dir(d.join("reports")).unwrap();
+    let src = d.join("book.xlsx");
+    // A real workbook with an external reference to its neighbour. The engine must
+    // calculate links relative to the final folder, never the private staging folder.
+    const REL: &str = "http://schemas.openxmlformats.org/officeDocument/2006/relationships";
+    const PKG: &str = "http://schemas.openxmlformats.org/package/2006/relationships";
+    const SHEET: &str = "http://schemas.openxmlformats.org/spreadsheetml/2006/main";
+    const LINK: &str = "xl/externalLinks/_rels/externalLink1.xml.rels";
+    let mut zip = zip::ZipWriter::new(std::fs::File::create(&src).unwrap());
+    for (part, xml) in [
+        ("[Content_Types].xml", r#"<Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+            <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+            <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+            <Override PartName="/xl/externalLinks/externalLink1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.externalLink+xml"/>
+        </Types>"#.to_owned()),
+        ("_rels/.rels", format!(r#"<Relationships xmlns="{PKG}"><Relationship Id="rId1" Type="{REL}/officeDocument" Target="xl/workbook.xml"/></Relationships>"#)),
+        ("xl/workbook.xml", format!(r#"<workbook xmlns="{SHEET}" xmlns:r="{REL}"><sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets>
+            <externalReferences><externalReference r:id="rId2"/></externalReferences></workbook>"#)),
+        ("xl/_rels/workbook.xml.rels", format!(r#"<Relationships xmlns="{PKG}">
+            <Relationship Id="rId1" Type="{REL}/worksheet" Target="worksheets/sheet1.xml"/>
+            <Relationship Id="rId2" Type="{REL}/externalLink" Target="externalLinks/externalLink1.xml"/></Relationships>"#)),
+        ("xl/worksheets/sheet1.xml", format!(r#"<worksheet xmlns="{SHEET}"><sheetData>
+            <row r="1"><c r="B1"><f>[1]Sheet1!A1</f><v>10</v></c></row></sheetData></worksheet>"#)),
+        ("xl/externalLinks/externalLink1.xml", format!(r#"<externalLink xmlns="{SHEET}" xmlns:r="{REL}">
+            <externalBook r:id="rId1"><sheetNames><sheetName val="Sheet1"/></sheetNames></externalBook></externalLink>"#)),
+        (LINK, format!(r#"<Relationships xmlns="{PKG}"><Relationship Id="rId1" Type="{REL}/externalLinkPath" Target="Source.xlsx" TargetMode="External"/></Relationships>"#)),
+    ] {
+        zip.start_file(part, zip::write::SimpleFileOptions::default()).unwrap();
+        zip.write_all(xml.as_bytes()).unwrap();
+    }
+    drop(zip.finish().unwrap());
+    let target = |name: &str| {
+        let mut archive = zip::ZipArchive::new(std::fs::File::open(d.join(name)).unwrap()).unwrap();
+        let mut rels = String::new();
+        archive
+            .by_name(LINK)
+            .unwrap()
+            .read_to_string(&mut rels)
+            .unwrap();
+        rels.split_once("Target=\"")
+            .unwrap()
+            .1
+            .split('"')
+            .next()
+            .unwrap()
+            .to_owned()
+    };
+    let result = ok(d, &["export", "book.xlsx", "reports/copy.xlsx"]);
+    assert_eq!(result["result"]["path"], result["output"]);
+    assert_eq!(target("reports/copy.xlsx"), "../Source.xlsx");
+    ok(
+        d,
+        &[
+            "run",
+            "book.xlsx",
+            "cell.set",
+            "cell=A1",
+            "input=1",
+            "--out",
+            "copy.xlsx",
+        ],
+    );
+    assert_eq!(target("copy.xlsx"), "Source.xlsx");
+    ok(d, &["run", "book.xlsx", "cell.set", "cell=A1", "input=2"]);
+    assert_eq!(target("book.xlsx"), "Source.xlsx");
+    assert_eq!(ok(d, &["get", "book.xlsx", "/Sheet1/A1"])["value"], 2.0);
+}
+
+#[test]
 fn export_protects_its_source_and_reports_the_published_path() {
     let temp = tempfile::tempdir().unwrap();
     let d = temp.path();

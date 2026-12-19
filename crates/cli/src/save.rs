@@ -8,7 +8,7 @@ use std::path::{Path, PathBuf};
 
 use crate::engines::Doc;
 use crate::error::CliError;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// Resolve the destination once so publishing uses the exact path we checked.
 pub(crate) struct Target<'a> {
@@ -140,10 +140,20 @@ impl Target<'_> {
     }
 
     pub(crate) fn save(self, doc: &mut Doc) -> Result<(), CliError> {
+        if let Doc::Sheet(session) = doc
+            && self.is_workbook()
+        {
+            return self.publish_workbook(session).map(drop);
+        }
         self.publish(|staged| doc.write(staged))
     }
 
     pub(crate) fn export(self, doc: &mut Doc, page: Option<u64>) -> Result<Value, CliError> {
+        if let Doc::Sheet(session) = doc
+            && self.is_workbook()
+        {
+            return self.publish_workbook(session);
+        }
         let path = self.requested;
         self.publish(|staged| {
             let mut value = doc.write_export(staged, page)?;
@@ -154,6 +164,37 @@ impl Target<'_> {
             );
             Ok(value)
         })
+    }
+
+    fn is_workbook(&self) -> bool {
+        use gridcraft_engine::io::FileKind;
+        matches!(
+            FileKind::from_path(&self.requested.to_string_lossy()),
+            Some(FileKind::Xlsx | FileKind::Json)
+        )
+    }
+
+    // GridCraft rebases external links to the folder passed to its encoder. Give it
+    // the actual destination and stage only the bytes, keeping the original name
+    // for embedded workbook references and the Excel package type.
+    fn publish_workbook(self, session: &mut gridcraft_engine::Session) -> Result<Value, CliError> {
+        use gridcraft_engine::io;
+        let path = self.requested.to_string_lossy().into_owned();
+        let doc = session
+            .doc_mut()
+            .map_err(|e| CliError::new("engine", e.to_string()))?;
+        let bytes = io::save_file_bytes(&doc.wb, &path)
+            .map_err(|e| CliError::new("engine", e.to_string()))?;
+        self.publish(|staged| Ok(std::fs::write(staged, &bytes)?))?;
+
+        // Match file.save's clean snapshot and CELL("filename") only after publication.
+        let file = io::source_path(&path);
+        if doc.wb.source_path != file {
+            std::sync::Arc::make_mut(&mut doc.wb).source_path = file;
+        }
+        doc.saved = doc.wb.clone();
+        doc.path = Some(path.clone());
+        Ok(json!({"path": path, "bytes": bytes.len()}))
     }
 }
 
@@ -184,6 +225,32 @@ pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn workbook_snapshot_moves_only_after_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("budget.xlsx");
+        let mut book = Doc::blank(crate::engines::Kind::Sheet, None).unwrap();
+        book.execute("cell.set", json!({"cell":"A1", "input":"42"}))
+            .unwrap();
+        assert!(book.dirty());
+
+        let pending = target(&file, false).unwrap();
+        std::fs::write(&file, b"concurrent file").unwrap();
+        assert_eq!(pending.save(&mut book).unwrap_err().code, "exists");
+        assert_eq!(std::fs::read(&file).unwrap(), b"concurrent file");
+        assert!(book.dirty());
+
+        save_doc(&mut book, &file).unwrap();
+        assert!(!book.dirty());
+        let Doc::Sheet(session) = book else {
+            unreachable!()
+        };
+        let doc = session.active().unwrap();
+        assert_eq!(doc.path.as_deref(), file.to_str());
+        assert_eq!(doc.wb.source_path.as_deref(), Some(file.as_path()));
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+    }
 
     #[test]
     fn failed_or_missing_engine_output_leaves_original_and_no_staging_files() {

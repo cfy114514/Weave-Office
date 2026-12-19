@@ -14,3 +14,6 @@ gridcraft-engine = { path = "../../vendor/gridcraft/crates/engine" }
 deckcraft-engine = { path = "../../vendor/deckcraft/crates/engine" }
 pdfcraft-automation = { path = "../../vendor/pdfcraft/crates/automation", default-features = false }
 tempfile = "3"
+
+[dev-dependencies]
+zip = { version = "3", default-features = false, features = ["deflate"] }
