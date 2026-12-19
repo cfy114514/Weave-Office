@@ -118,7 +118,8 @@ def main() -> None:
         app = work / "Weave Office.app"
         script("build-macos-app.py", "--target", target, "--output", app)
         exe = app / "Contents/MacOS/weave-office"
-        run("lipo", "-verify_arch", cpu, exe)
+        # Apple lipo consumes every argument after -verify_arch as a CPU name.
+        run("lipo", exe, "-verify_arch", cpu)
         if os.uname().machine == cpu:
             check_version(exe)
         script("package-macos-dmg.py", "--app", app, "--output",

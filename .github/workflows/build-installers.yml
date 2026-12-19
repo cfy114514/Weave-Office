@@ -87,6 +87,7 @@ jobs:
           if ($file.VersionInfo.ProductVersion -ne $version -or $file.VersionInfo.ProductName -ne 'Weave Office') {
             throw "Unexpected Windows product metadata"
           }
+          Add-Type -AssemblyName System.Drawing
           $icon = [System.Drawing.Icon]::ExtractAssociatedIcon($file.FullName)
           if (!$icon) { throw "Missing application icon" }
           $icon.Dispose()
