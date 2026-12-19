@@ -11,7 +11,7 @@
 <p align="center">
   <b>One app for every document. Built for AI agents.</b><br>
   An open-source desktop office suite written in Rust: documents, spreadsheets, slides, PDF, Markdown, code and rich text,<br>
-  opened, edited and saved in one row of file tabs. The same binary is a command line that AI agents call directly.
+  opened, edited and saved in one row of file tabs. The same binary is a command line that AI agents call directly. Path edits locate long documents and sparse sheets without reading unrelated content. Batch failures stay in memory, and saves check for external changes before publishing.
 </p>
 
 <p align="center">
