@@ -37,56 +37,68 @@ fn draw_toolbar(
     });
     ui.visuals_mut().button_frame = false;
     let mut commands = Vec::new();
+    let mac = ui.ctx().os().is_mac();
+    let key = |apple, other| if mac { apple } else { other };
     ui.menu_button(tr("文件"), |ui| {
-        menu_item(ui, &mut commands, "新建", "⌘N", "file.new", true);
-        menu_item(ui, &mut commands, "打开", "⌘O", "file.open", true);
+        let mut item = |ui: &mut egui::Ui, label, shortcut, command, enabled| {
+            let enabled = enabled && (navigation_enabled || command == "app.quit");
+            menu_item(ui, &mut commands, label, shortcut, command, enabled);
+        };
+        item(ui, "新建", key("⌘N", "Ctrl+N"), "file.new", true);
+        item(ui, "打开", key("⌘O", "Ctrl+O"), "file.open", true);
         ui.separator();
-        menu_item(ui, &mut commands, "保存", "⌘S", "file.save", has_document);
-        menu_item(
+        item(ui, "保存", key("⌘S", "Ctrl+S"), "file.save", has_document);
+        item(
             ui,
-            &mut commands,
             "另存为",
-            "⇧⌘S / F12",
+            key("⇧⌘S / F12", "Ctrl+Shift+S / F12"),
             "file.save_as",
             has_document,
         );
-        menu_item(
-            ui,
-            &mut commands,
-            "导出 PDF",
-            "",
-            "file.exportPdf",
-            has_document,
-        );
-        menu_item(ui, &mut commands, "打印", "⌘P", "file.print", has_document);
+        item(ui, "导出 PDF", "", "file.exportPdf", has_document);
+        item(ui, "打印", key("⌘P", "Ctrl+P"), "file.print", has_document);
         ui.separator();
-        menu_item(
+        item(
             ui,
-            &mut commands,
             "关闭",
-            "⌘W / ⌘F4",
+            key("⌘W / ⌘F4", "Ctrl+W / Ctrl+F4"),
             "file.close",
             has_document,
         );
-        menu_item(ui, &mut commands, "设置", "⌘,", "file.options", true);
-        menu_item(ui, &mut commands, "关于", "", "app.about", true);
+        item(ui, "设置", key("⌘,", "Ctrl+,"), "file.options", true);
+        item(ui, "关于", "", "app.about", true);
         ui.separator();
-        menu_item(ui, &mut commands, "退出", "⌘Q", "app.quit", true);
+        item(ui, "退出", key("⌘Q", "Ctrl+Q"), "app.quit", true);
     });
 
     for (icon, label, command, enabled) in [
-        (Icon::OpenFolder, "打开 (⌘O)", "file.open", true),
-        (Icon::Save, "保存 (⌘S)", "file.save", has_document),
-        (Icon::Print, "打印 (⌘P)", "file.print", has_document),
+        (
+            Icon::OpenFolder,
+            key("打开 (⌘O)", "打开 (Ctrl+O)"),
+            "file.open",
+            true,
+        ),
+        (
+            Icon::Save,
+            key("保存 (⌘S)", "保存 (Ctrl+S)"),
+            "file.save",
+            has_document,
+        ),
+        (
+            Icon::Print,
+            key("打印 (⌘P)", "打印 (Ctrl+P)"),
+            "file.print",
+            has_document,
+        ),
         (
             Icon::Undo,
-            "撤销 (⌘Z)",
+            key("撤销 (⌘Z)", "撤销 (Ctrl+Z)"),
             "edit.undo",
             has_document && can_undo,
         ),
         (
             Icon::Redo,
-            "重做 (⇧⌘Z)",
+            key("重做 (⇧⌘Z)", "重做 (Ctrl+Shift+Z)"),
             "edit.redo",
             has_document && can_redo,
         ),
@@ -112,11 +124,6 @@ fn menu_item(
     command: &str,
     enabled: bool,
 ) {
-    let navigation_enabled = command == "app.quit"
-        || !ui.ctx().data(|data| {
-            data.get_temp::<bool>(egui::Id::unique("weave-host-navigation-blocked"))
-                .unwrap_or(false)
-        });
     let label = tr(label);
     let icon = match command {
         "file.new" => Icon::New,
@@ -130,7 +137,7 @@ fn menu_item(
         _ => Icon::More,
     };
     let clicked = ui
-        .add_enabled_ui(enabled && navigation_enabled, |ui| {
+        .add_enabled_ui(enabled, |ui| {
             let (rect, response) =
                 ui.allocate_exact_size(egui::vec2(220.0, 28.0), egui::Sense::click());
             response.widget_info(|| {

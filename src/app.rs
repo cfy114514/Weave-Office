@@ -1161,6 +1161,7 @@ impl WeaveApp {
         if blocked {
             return;
         }
+        self.pdf_history_shortcuts(ctx);
         let close_pane = self.panes.is_split();
         let split = ctx.input_mut(|input| {
             let right = consume_exact_shortcut(
@@ -1223,6 +1224,58 @@ impl WeaveApp {
                 9 => self.begin_print(ctx),
                 _ => {}
             }
+        }
+    }
+    // Hosted PDF disables its standalone shortcut registry. Give its document the same
+    // history commands as the toolbar, leaving keyboard input to fields and overlays.
+    fn pdf_history_shortcuts(&mut self, ctx: &egui::Context) {
+        if !self.live_editor() {
+            return;
+        }
+        let Some(crate::editor::Editor::Pdf(pdf)) = self.host.active_mut().map(|d| &mut d.editor)
+        else {
+            return;
+        };
+        if !ctx.input(|i| i.focused && (i.key_pressed(Key::Z) || i.key_pressed(Key::Y)))
+            || pdf.palette_open
+            || ctx.text_edit_focused()
+            || egui::Popup::is_any_open(ctx)
+            || pdf
+                .active_ids()
+                .is_some_and(|(i, _)| pdf.views[i].forms.focus.is_some())
+        {
+            return;
+        }
+        let ctrl_y = !ctx.os().is_mac();
+        let mut commands = Vec::new();
+        ctx.input_mut(|input| {
+            input.events.retain(|event| {
+                let egui::Event::Key {
+                    key,
+                    pressed: true,
+                    modifiers,
+                    ..
+                } = event
+                else {
+                    return true;
+                };
+                let command = egui::Modifiers::COMMAND;
+                match key {
+                    Key::Z if modifiers.matches_exact(command) => commands.push("edit.undo"),
+                    Key::Z if modifiers.matches_exact(command | egui::Modifiers::SHIFT) => {
+                        commands.push("edit.redo")
+                    }
+                    Key::Y if ctrl_y && modifiers.matches_exact(command) => {
+                        commands.push("edit.redo")
+                    }
+                    _ => return true,
+                }
+                false
+            });
+        });
+        // PDF commands can access egui. Dispatch in key order after releasing the input lock.
+        for command in commands {
+            pdf.execute(command);
         }
     }
     fn sync_single_pane(&mut self) {
@@ -1870,7 +1923,11 @@ impl WeaveApp {
                         }
                         ui.add_enabled_ui(!self.host.workspace.tabs().is_empty(), |ui| {
                             ui.menu_button(tr("分屏"), |ui| {
-                                if ui.button(tr("左右分屏")).on_hover_text("⌥⌘→").clicked()
+                                let mac = ui.ctx().os().is_mac();
+                                if ui
+                                    .button(tr("左右分屏"))
+                                    .on_hover_text(if mac { "⌥⌘→" } else { "Ctrl+Alt+→" })
+                                    .clicked()
                                 {
                                     self.actions.push_back(Action::Split(
                                         crate::panes::SplitAxis::LeftRight,
@@ -1879,7 +1936,10 @@ impl WeaveApp {
                                     ));
                                     ui.close();
                                 }
-                                if ui.button(tr("上下分屏")).on_hover_text("⌥⌘↓").clicked()
+                                if ui
+                                    .button(tr("上下分屏"))
+                                    .on_hover_text(if mac { "⌥⌘↓" } else { "Ctrl+Alt+↓" })
+                                    .clicked()
                                 {
                                     self.actions.push_back(Action::Split(
                                         crate::panes::SplitAxis::TopBottom,
@@ -1888,7 +1948,11 @@ impl WeaveApp {
                                     ));
                                     ui.close();
                                 }
-                                if self.panes.is_split() && ui.button(tr("关闭窗格")).clicked()
+                                if self.panes.is_split()
+                                    && ui
+                                        .button(tr("关闭窗格"))
+                                        .on_hover_text(if mac { "⌥⌘W" } else { "Ctrl+Alt+W" })
+                                        .clicked()
                                 {
                                     self.actions
                                         .push_back(Action::ClosePane(self.panes.focused_id()));
@@ -2817,6 +2881,117 @@ mod tests {
     }
 
     #[test]
+    fn pdf_history_shortcuts_restore_deleted_pages_and_preserve_event_order() {
+        let mut host = Host::default();
+        host.new_document(DocumentKind::Pdf).unwrap();
+        let editor = &mut host.active_mut().unwrap().editor;
+        editor.command("page.insert_blank", json!({})).unwrap();
+        editor.command("page.delete", json!({})).unwrap();
+        let mut app = test_app(host);
+        app.sync_single_pane();
+        let pages = |app: &WeaveApp| {
+            let crate::editor::Editor::Pdf(pdf) = &app.host.active().unwrap().editor else {
+                panic!("expected PDF");
+            };
+            let (_, id) = pdf.active_ids().unwrap();
+            pdf.session.get(id).unwrap().info.pages.len()
+        };
+        let ctx = egui::Context::default();
+        let send = |app: &mut WeaveApp, events| {
+            ctx.begin_pass(egui::RawInput {
+                events,
+                ..Default::default()
+            });
+            app.shortcuts(&ctx);
+            let remaining = ctx.input(|i| i.events.clone());
+            ctx.end_pass().textures_delta.clear();
+            remaining
+        };
+        let undo = shortcut_event(Key::Z, egui::Modifiers::COMMAND);
+        let redo = shortcut_event(Key::Z, egui::Modifiers::COMMAND | egui::Modifiers::SHIFT);
+        let other = shortcut_event(Key::Z, egui::Modifiers::COMMAND | egui::Modifiers::ALT);
+        assert_eq!(pages(&app), 1);
+        assert!(send(&mut app, vec![undo.clone()]).is_empty());
+        assert_eq!(pages(&app), 2);
+        let remaining = send(&mut app, vec![redo.clone(), other, undo]);
+        assert!(
+            matches!(remaining.as_slice(), [egui::Event::Key { key: Key::Z, modifiers, .. }] if modifiers.alt)
+        );
+        assert_eq!(pages(&app), 2);
+        assert!(send(&mut app, vec![redo]).is_empty());
+        assert_eq!(pages(&app), 1);
+        ctx.set_os(egui::os::OperatingSystem::Windows);
+        let ctrl = egui::Modifiers::CTRL | egui::Modifiers::COMMAND;
+        assert!(send(&mut app, vec![shortcut_event(Key::Z, ctrl)]).is_empty());
+        assert_eq!(pages(&app), 2);
+        assert!(send(&mut app, vec![shortcut_event(Key::Y, ctrl)]).is_empty());
+        assert_eq!(pages(&app), 1);
+        ctx.set_os(egui::os::OperatingSystem::Mac);
+        let cmd = egui::Modifiers::MAC_CMD | egui::Modifiers::COMMAND;
+        assert!(send(&mut app, vec![shortcut_event(Key::Z, cmd)]).is_empty());
+        assert_eq!(pages(&app), 2);
+        assert_eq!(send(&mut app, vec![shortcut_event(Key::Y, cmd)]).len(), 1);
+        assert_eq!(pages(&app), 2);
+        assert!(
+            send(
+                &mut app,
+                vec![shortcut_event(Key::Z, cmd | egui::Modifiers::SHIFT)]
+            )
+            .is_empty()
+        );
+        assert_eq!(pages(&app), 1);
+    }
+
+    #[test]
+    fn pdf_history_shortcuts_leave_focused_text_dialogs_and_other_editors_alone() {
+        let ctx = egui::Context::default();
+        let undo = shortcut_event(Key::Z, egui::Modifiers::COMMAND);
+        let check = |app: &mut WeaveApp| {
+            ctx.begin_pass(egui::RawInput {
+                events: vec![undo.clone()],
+                ..Default::default()
+            });
+            let before = ctx.input(|i| i.events.clone());
+            app.shortcuts(&ctx);
+            assert_eq!(ctx.input(|i| i.events.clone()), before);
+            assert!(app.actions.is_empty());
+            ctx.end_pass().textures_delta.clear();
+        };
+        let mut host = Host::default();
+        host.new_document(DocumentKind::PlainText).unwrap();
+        let mut app = test_app(host);
+        app.sync_single_pane();
+        check(&mut app);
+
+        let mut host = Host::default();
+        host.new_document(DocumentKind::Pdf).unwrap();
+        host.active_mut()
+            .unwrap()
+            .editor
+            .command("page.rotate", json!({}))
+            .unwrap();
+        let mut app = test_app(host);
+        app.sync_single_pane();
+        app.preferences = true;
+        check(&mut app);
+        app.preferences = false;
+        let mut text = String::from("draft");
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.text_edit_singleline(&mut text).request_focus();
+        });
+        output.textures_delta.clear();
+        assert!(ctx.text_edit_focused());
+        check(&mut app);
+        ctx.memory_mut(|m| m.stop_text_input());
+        open_editor_modal(&mut app.host.active_mut().unwrap().editor);
+        check(&mut app);
+        assert_eq!(
+            app.host.active().unwrap().editor.history_available(),
+            (true, false)
+        );
+    }
+
+    #[test]
     fn split_shortcuts_arrange_open_documents_without_taking_shifted_arrows() {
         let mut host = Host::default();
         let first = host.new_document(DocumentKind::Text).unwrap();
@@ -2970,7 +3145,11 @@ mod tests {
             "missing {second_title} in {labels:?}"
         );
         assert_eq!(
-            count("撤销 (⌘Z)"),
+            count(if ctx.os().is_mac() {
+                "撤销 (⌘Z)"
+            } else {
+                "撤销 (Ctrl+Z)"
+            }),
             2,
             "both editors must paint, labels={labels:?}"
         );
@@ -3403,7 +3582,11 @@ mod tests {
         replay.draw_chrome = true;
         replay.frame(Vec::new());
         replay.frame(Vec::new());
-        let open = replay.widget_rect("打开 (⌘O)");
+        let open = replay.widget_rect(if replay.ctx.os().is_mac() {
+            "打开 (⌘O)"
+        } else {
+            "打开 (Ctrl+O)"
+        });
         replay.click(open.center());
         assert!(replay.app.file_dialogs.is_empty());
         assert_eq!(replay.app.host.workspace.active(), Some(id));
