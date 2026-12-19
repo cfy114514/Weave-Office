@@ -1,0 +1,162 @@
+name: Build installers
+
+on:
+  workflow_dispatch:
+    inputs:
+      attach_to_draft:
+        description: Attach verified packages to an existing draft for this exact commit
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    name: ${{ matrix.os }} ${{ matrix.arch }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {os: windows, arch: x64, runner: windows-2025, target: x86_64-pc-windows-msvc}
+          - {os: windows, arch: arm64, runner: windows-2025, target: aarch64-pc-windows-msvc}
+          - {os: windows, arch: x86, runner: windows-2025, target: i686-pc-windows-msvc}
+          - {os: macos, arch: arm64, runner: macos-15, target: aarch64-apple-darwin}
+          - {os: macos, arch: x64, runner: macos-15, target: x86_64-apple-darwin}
+          - {os: linux, arch: x64, runner: ubuntu-24.04, target: x86_64-unknown-linux-gnu}
+    env:
+      CARGO_NET_GIT_FETCH_WITH_CLI: "true"
+      CARGO_BUILD_JOBS: "3"
+      PYTHONUTF8: "1"
+      PYTHONDONTWRITEBYTECODE: "1"
+      ARCH: ${{ matrix.arch }}
+      TARGET: ${{ matrix.target }}
+    steps:
+      - name: Preserve source bytes on Windows
+        if: runner.os == 'Windows'
+        run: |
+          git config --global core.autocrlf false
+          git config --global core.longpaths true
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+      - name: Install the pinned Rust toolchain
+        shell: bash
+        run: |
+          channel=$(python -c 'import tomllib; print(tomllib.load(open("rust-toolchain.toml","rb"))["toolchain"]["channel"])')
+          rustup toolchain install "$channel" --profile minimal --target "$TARGET" --no-self-update
+          rustc --version
+      - name: Set up NSIS and NASM
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco install nsis nasm -y --no-progress
+          if ($LASTEXITCODE -ne 0) { throw "Unable to prepare Windows tools" }
+          "${env:ProgramFiles(x86)}\NSIS" >> $env:GITHUB_PATH
+          "$env:ProgramFiles\NASM" >> $env:GITHUB_PATH
+      - name: Mount a disposable build volume
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          volume="$RUNNER_TEMP/WeaveBuild"
+          hdiutil create -size 12g -type SPARSE -fs APFS -volname WeaveBuild "$RUNNER_TEMP/build.sparseimage"
+          hdiutil attach -nobrowse -mountpoint "$volume" "$RUNNER_TEMP/build.sparseimage"
+          echo "WEAVE_DEV_VOLUME=$volume" >> "$GITHUB_ENV"
+      - name: Install Linux build and display dependencies
+        if: runner.os == 'Linux'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libxkbcommon-x11-0 libgl1-mesa-dri libgl1 libwayland-dev libx11-dev libxrandr-dev libudev-dev xvfb xauth
+      - name: Verify inputs and build
+        shell: bash
+        run: |
+          work="$RUNNER_TEMP/weave"
+          if [[ "$RUNNER_OS" == macOS ]]; then work="$WEAVE_DEV_VOLUME/DevCache/WeaveOffice"; fi
+          python scripts/build-release.py --arch "$ARCH" --work "$work" --output "$RUNNER_TEMP/packages"
+      - name: Check Windows resources
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $file = Get-Item "$env:RUNNER_TEMP\weave\target\$env:TARGET\release\weave-office.exe"
+          $version = python -c "import tomllib; print(tomllib.load(open('Cargo.toml','rb'))['package']['version'])"
+          if ($file.VersionInfo.ProductVersion -ne $version -or $file.VersionInfo.ProductName -ne 'Weave Office') {
+            throw "Unexpected Windows product metadata"
+          }
+          $icon = [System.Drawing.Icon]::ExtractAssociatedIcon($file.FullName)
+          if (!$icon) { throw "Missing application icon" }
+          $icon.Dispose()
+      - name: Install, create a document and uninstall on the disposable Windows runner
+        if: runner.os == 'Windows' && matrix.arch != 'arm64'
+        shell: pwsh
+        run: |
+          $installer = Get-Item "$env:RUNNER_TEMP\packages\*.exe"
+          $dir = "$env:LOCALAPPDATA\Programs\Weave Office"
+          if (Test-Path $dir) { throw "A previous installation exists" }
+          $process = Start-Process $installer.FullName -ArgumentList '/S' -Wait -PassThru
+          if ($process.ExitCode -ne 0) { throw "Installation failed" }
+          $app = Join-Path $dir 'weave-office.exe'
+          $doc = Join-Path $env:RUNNER_TEMP 'example.docx'
+          if (!(Test-Path "$dir\licenses\WEAVE-OFFICE-LICENSE.txt")) { throw "Missing licenses" }
+          $process = Start-Process $app -ArgumentList @('create', ('"' + $doc + '"')) -Wait -PassThru
+          if ($process.ExitCode -ne 0 -or !(Test-Path $doc)) { throw "Document creation failed" }
+          $hash = (Get-FileHash $doc).Hash
+          $process = Start-Process "$dir\Uninstall.exe" -ArgumentList @('/S', "_?=$dir") -Wait -PassThru
+          if ($process.ExitCode -ne 0 -or (Test-Path $app) -or (Get-FileHash $doc).Hash -ne $hash) {
+            throw "Uninstall failed or changed the document"
+          }
+      - name: Check the extracted Linux package
+        if: runner.os == 'Linux'
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: |
+          cd "$RUNNER_TEMP"
+          tar -xzf packages/*.tar.gz
+          WeaveOffice-*/weave-office --version
+          timeout 90s xvfb-run -a WeaveOffice-*/weave-office --smoke-startup
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: package-${{ matrix.os }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/packages/WeaveOffice-*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  attach:
+    name: Attach builds and checksums to the draft
+    if: inputs.attach_to_draft && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
+    needs: package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    permissions:
+      contents: write
+      actions: read
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          pattern: package-*
+          path: packages
+          merge-multiple: true
+      - name: Verify names and the draft target before attaching
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd packages
+          linux=(WeaveOffice-*-linux-x64.tar.gz)
+          [[ "${linux[0]}" =~ ^WeaveOffice-([0-9]+\.[0-9]+\.[0-9]+)-linux-x64\.tar\.gz$ ]]
+          version="${BASH_REMATCH[1]}"
+          files=(WeaveOffice-"$version"-{linux-x64.tar.gz,macos-{arm64,x64}.dmg,windows-{x64,arm64,x86}-setup.exe})
+          for file in "${files[@]}"; do
+            [[ -s "$file" && -f "$file" && ! -L "$file" ]]
+          done
+          sha256sum "${files[@]}" > SHA256SUMS.txt
+          gh release view "v$version" --json isDraft,targetCommitish |
+            jq -e --arg sha "$GITHUB_SHA" '.isDraft and .targetCommitish == $sha'
+          gh release upload "v$version" "${files[@]}" SHA256SUMS.txt

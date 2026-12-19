@@ -1,4 +1,26 @@
-# macOS local bundle
+# Desktop packages
+
+## Manual builds on GitHub
+
+The [Build installers workflow](../.github/workflows/build-installers.yml) runs on manual
+dispatch only. It builds the three Windows installers and two macOS disk images listed below,
+plus a portable Linux x86-64 archive. The jobs use the version in the root Cargo manifest,
+the pinned Rust toolchain and the checked font and translation inputs. Windows runners use
+MSVC directly. Linux builders can still use `cargo-xwin` as described below.
+
+To test packaging, choose **Actions → Build installers → Run workflow**. Leave
+`attach_to_draft` unchecked to keep the files in the run's artifacts for seven days.
+The Windows x64 and x86 jobs install the application, create a document, uninstall the
+application and check that the document survives. ARM64 receives static PE and resource
+checks. macOS builds use local ad-hoc signatures and verify the disk images. The Linux job
+extracts the archive and runs the application under a virtual display.
+
+To prepare a release, first create an empty draft named `v<version>` with its target set
+to the full commit SHA at the head of the default branch. Run the workflow from that branch
+with `attach_to_draft` checked. After all six jobs pass, a separate job verifies the draft
+target and uploads the six packages and `SHA256SUMS.txt`. It cannot replace existing assets
+or publish a release. Review the checksums, signing status and platform limitations before
+publishing the draft.
 
 ## Five-architecture release
 

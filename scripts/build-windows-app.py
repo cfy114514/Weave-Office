@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Cross-compile Windows MSVC releases on Linux and package per-user NSIS installers."""
+"""Build Windows MSVC releases on Windows or Linux and package per-user NSIS installers."""
 
 from __future__ import annotations
 
@@ -29,9 +29,18 @@ def verify_pe(executable: Path, machine: int) -> None:
         if stream.read(2) != b"MZ":
             raise ValueError(f"not a Windows executable: {executable}")
         stream.seek(0x3C)
-        stream.seek(struct.unpack("<I", stream.read(4))[0])
+        header = struct.unpack("<I", stream.read(4))[0]
+        stream.seek(header)
         if stream.read(4) != b"PE\0\0" or struct.unpack("<H", stream.read(2))[0] != machine:
             raise ValueError(f"incorrect Windows architecture: {executable}")
+        # The GUI subsystem prevents a console window from opening on double-click.
+        stream.seek(header + 24 + 68)
+        if stream.read(2) != b"\x02\x00":
+            raise ValueError(f"expected a Windows GUI executable: {executable}")
+        # Entry 2 of the PE32/PE32+ data directories holds the icon and VERSIONINFO.
+        stream.seek(header + 24 + (96 if machine == 0x014C else 112) + 2 * 8)
+        if not all(struct.unpack("<II", stream.read(8))):
+            raise ValueError(f"missing Windows resources: {executable}")
 
 
 def main() -> None:
@@ -60,7 +69,7 @@ def main() -> None:
         parser.error("inputs and Cargo output must stay outside the source checkout")
     # These modules use WEAVE_DEV_VOLUME to calculate their default paths. Verification below
     # receives explicit external paths, so a Linux builder can use its mounted root volume.
-    os.environ.setdefault("WEAVE_DEV_VOLUME", "/")
+    os.environ.setdefault("WEAVE_DEV_VOLUME", inputs.anchor)
     for script, name in (
         ("prepare-fonts.py", "craft-fonts"),
         ("prepare-document-fonts.py", "weave-document-fonts"),
@@ -90,13 +99,14 @@ def main() -> None:
     for arch in args.arch:
         triple, machine = TARGETS[arch]
         build_env = env.copy()
-        if arch == "x86":
+        if arch == "x86" and os.name != "nt":
             # Clang 19 ignores cc-rs' -arch:SSE2 spelling; AWS-LC requires SSE2 on x86.
             # cc-rs merges hyphenated target flags with cargo-xwin's underscore SDK flags.
             # This leaves Linux host build dependencies on their own compiler flags.
             for name in ("CFLAGS_i686-pc-windows-msvc", "CXXFLAGS_i686-pc-windows-msvc"):
                 build_env[name] = (build_env.get(name, "") + " /clang:-msse2").strip()
-        command = ["cargo", "xwin", "build", "--locked", "--release", "--package", "weave-office",
+        cargo = ["cargo"] if os.name == "nt" else ["cargo", "xwin"]
+        command = [*cargo, "build", "--locked", "--release", "--package", "weave-office",
                    "--bin", "weave-office", "--target", triple, "--jobs", str(args.jobs)]
         if args.offline:
             command.append("--offline")
@@ -115,12 +125,16 @@ def main() -> None:
             bundle["copy_document_font_notice"](licenses, inputs / "weave-document-fonts")
             bundle["copy_i18n_notices"](licenses, inputs / "craft-i18n")
             installer = output / f"WeaveOffice-{version}-windows-{arch}-setup.exe"
-            package_command = [
-                "makensis", f"-DVERSION={version}", f"-DARCH={arch}", f"-DSTAGE={stage}",
-                f"-DOUTPUT={installer}", f"-DICON={ROOT / 'assets/app-icon/weave-office.ico'}",
-            ]
+            definitions = {
+                "VERSION": version, "ARCH": arch, "STAGE": stage, "OUTPUT": installer,
+                "ICON": ROOT / "assets/app-icon/weave-office.ico",
+            }
             if signing:
-                package_command.append("-DSIGN_COMMAND=" + shlex.join([signing["cmd"], *signing["args"]]))
+                args_to_quote = [signing["cmd"], *signing["args"]]
+                quote = subprocess.list2cmdline if os.name == "nt" else shlex.join
+                definitions["SIGN_COMMAND"] = quote(args_to_quote)
+            prefix = "/D" if os.name == "nt" else "-D"
+            package_command = ["makensis", *(f"{prefix}{key}={value}" for key, value in definitions.items())]
             subprocess.run([*package_command, str(ROOT / "packaging/windows/installer.nsi")], check=True)
             print(installer, flush=True)
 
