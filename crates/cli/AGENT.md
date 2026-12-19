@@ -19,9 +19,12 @@ commands drive the same engines as the editors, so files look exactly as they wi
    `slides`, `pdf`.
 5. **Every call opens the file afresh**: the caret is at the start and nothing is selected.
    Engine commands that depend on each other (select, then format) go into **one `batch`**.
-6. A `batch` is all or nothing: if any step fails, the file is left untouched and the error
-   lists each step's status under `details.results`. Use `--dry-run` to try without writing,
-   `--out other.docx` to write a copy.
+6. If any `batch` step fails, the file stays unchanged. See `details.results` for step status.
+   Use `--dry-run` to try edits in memory, or `--out other.docx` to write a separate copy.
+   `batch` and `run` with `--dry-run` or `--out` reject commands that write directly, such as
+   `file.save`. Run `export` separately after the edits succeed. Both `--out` and `export`
+   require a destination distinct from the input. A dry run of `create` or `export` checks
+   paths and skips serialization.
 7. Paths are 1-based (`/body/p[1]`, `/slide[1]`, `/page[1]`). **Engine parameters keep each
    engine's own convention**: presentation `index`/`at` parameters are 0-based, PDF `page`
    parameters 1-based, spreadsheet cells A1-style.

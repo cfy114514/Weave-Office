@@ -2,10 +2,15 @@
 //! "command id + JSON params → JSON"; the adapters only give them one shape.
 
 use std::path::Path;
+use std::sync::LazyLock;
 
 use serde_json::{Value, json};
 
 use crate::error::CliError;
+
+// Building all PDF JSON schemas is expensive. A batch only needs one catalog.
+static PDF_TOOLS: LazyLock<Vec<pdfcraft_automation::ToolDef>> =
+    LazyLock::new(pdfcraft_automation::tools);
 
 /// Which engine handles a file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -282,7 +287,7 @@ impl Doc {
             }
             Doc::Sheet(_) => gridcraft_engine::find_command(id).is_some(),
             Doc::Slides(s) => s.commands().iter().any(|c| c.id == id),
-            Doc::Pdf { .. } => pdfcraft_automation::tools().iter().any(|t| t.name == id),
+            Doc::Pdf { .. } => PDF_TOOLS.iter().any(|t| t.name == id),
         }
     }
 
@@ -333,6 +338,15 @@ impl Doc {
     /// Export to another format (PDF, PNG, CSV, HTML, Markdown …). `page` picks the page or
     /// slide of a picture export.
     pub fn export(&mut self, path: &Path, page: Option<u64>) -> Result<Value, CliError> {
+        crate::save::target(path, true)?.export(self, page)
+    }
+
+    /// The caller owns the staging directory and publishes the result atomically.
+    pub(crate) fn write_export(
+        &mut self,
+        path: &Path,
+        page: Option<u64>,
+    ) -> Result<Value, CliError> {
         let text = path.to_string_lossy().into_owned();
         let ext = path
             .extension()
@@ -378,13 +392,13 @@ impl Doc {
                         )
                         .map_err(pdf_error)?;
                     let png = out
-                        .iter()
+                        .into_iter()
                         .find_map(|c| match c {
-                            pdfcraft_automation::Content::Png { data, .. } => Some(data.clone()),
+                            pdfcraft_automation::Content::Png { data, .. } => Some(data),
                             pdfcraft_automation::Content::Json(_) => None,
                         })
                         .ok_or_else(|| engine("the page did not render"))?;
-                    crate::save::write_bytes_atomic(path, &png)?;
+                    std::fs::write(path, png)?;
                     Ok(json!({"path": text, "page": page.unwrap_or(1)}))
                 } else if matches!(ext.as_str(), "txt" | "text") {
                     let v = pdf_value(
@@ -393,7 +407,7 @@ impl Doc {
                             .map_err(pdf_error)?,
                     );
                     let body = pdf_text(&v);
-                    crate::save::write_bytes_atomic(path, body.as_bytes())?;
+                    std::fs::write(path, body)?;
                     Ok(json!({"path": text}))
                 } else if matches!(ext.as_str(), "docx" | "xlsx" | "pptx" | "rtf") {
                     let v = automation
@@ -526,8 +540,8 @@ pub fn commands(kind: Kind) -> Vec<CommandDesc> {
                 })
                 .collect()
         }
-        Kind::Pdf => pdfcraft_automation::tools()
-            .into_iter()
+        Kind::Pdf => PDF_TOOLS
+            .iter()
             .map(|t| CommandDesc {
                 id: t.name.into(),
                 label: t.title.into(),
@@ -617,11 +631,81 @@ fn pdf_error(e: pdfcraft_automation::ToolError) -> CliError {
 
 /// Whether a PDF tool's schema has a `doc` argument (filled in with the open document).
 fn pdf_takes_doc(tool: &str) -> bool {
-    pdfcraft_automation::tools()
+    PDF_TOOLS
         .iter()
         .find(|t| t.name == tool)
         .and_then(|t| t.input_schema.get("properties"))
         .is_some_and(|p| p.get("doc").is_some())
+}
+
+/// The CLI publishes deferred edits only after success. Engine commands
+/// that write independently would bypass --dry-run, --out and batch rollback.
+pub(crate) fn check_deferred_command(kind: Kind, id: &str, params: &Value) -> Result<(), CliError> {
+    let writes = match kind {
+        Kind::Pdf => match id {
+            "command_run" => pdf_step_writes(params),
+            "command_batch" => params["steps"]
+                .as_array()
+                .is_some_and(|steps| steps.iter().any(pdf_step_writes)),
+            _ => pdf_writes(id, params),
+        },
+        Kind::Sheet if matches!(id, "file.exportPdf" | "file.print") => params["path"].is_string(),
+        _ => {
+            matches!(
+                id,
+                "file.save"
+                    | "file.saveAs"
+                    | "file.saveTemplate"
+                    | "file.rename"
+                    | "file.print"
+                    | "file.printPdf"
+                    | "file.recovery.save"
+                    | "file.recovery.discard"
+            ) || id.starts_with("file.export")
+                || (id == "mailings.finish" && params["path"].is_string())
+        }
+    };
+    if writes {
+        return Err(CliError::new("invalid_params", format!("{id} writes outside the deferred save"))
+            .suggest("use --out for the final document, or run the export separately after the edits succeed"));
+    }
+    Ok(())
+}
+
+fn pdf_step_writes(step: &Value) -> bool {
+    step["id"]
+        .as_str()
+        .and_then(|id| PDF_TOOLS.iter().find(|tool| tool.command == Some(id)))
+        .is_some_and(|tool| pdf_writes(tool.name, &step["params"]))
+}
+
+fn pdf_writes(id: &str, params: &Value) -> bool {
+    id.starts_with("doc_export_")
+        || matches!(
+            id,
+            "doc_save"
+                | "doc_batch"
+                | "doc_split"
+                | "doc_print"
+                | "measure_export"
+                | "sign_id_create"
+                | "sign_document"
+                | "accessibility_report"
+                | "accessibility_review_record"
+                | "accessibility_review_save"
+                | "accessibility_review_html"
+                | "form_merge_data"
+                | "action_run"
+                | "doc_compare_report"
+                | "ocr_recognize_files"
+                | "doc_reduce"
+                | "image_save"
+                | "doc_optimize"
+        )
+        || (matches!(
+            id,
+            "doc_combine" | "doc_create_multiple" | "page_extract" | "comments_summarize"
+        ) && (params["out"].is_string() || params["out_dir"].is_string()))
 }
 
 /// A PDF tool's reply as one JSON value; pictures are summarised (use `export` for files).

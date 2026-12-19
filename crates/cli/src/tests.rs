@@ -282,6 +282,180 @@ fn dry_run_and_out_leave_the_original_alone() {
 }
 
 #[test]
+fn deferred_commands_allow_memory_edits_but_block_writes_across_engines() {
+    for (kind, command) in [
+        (Kind::Word, "file.save"),
+        (Kind::Sheet, "file.exportCsv"),
+        (Kind::Sheet, "file.exportPdf"),
+        (Kind::Slides, "file.saveAs"),
+        (Kind::Slides, "file.export"),
+        (Kind::Pdf, "doc_save"),
+        (Kind::Pdf, "doc_export_text"),
+    ] {
+        let error = check_deferred_command(kind, command, &json!({"path":"out"})).unwrap_err();
+        assert_eq!(error.code, "invalid_params", "{command}");
+    }
+    let save = json!({"id":"file.save","params":{"doc":1,"path":"out.pdf"}});
+    assert!(check_deferred_command(Kind::Pdf, "command_run", &save).is_err());
+    assert!(
+        check_deferred_command(
+            Kind::Pdf,
+            "command_batch",
+            &json!({"steps":[{"id":"file.properties"}, save]})
+        )
+        .is_err()
+    );
+    for (kind, command) in [
+        (Kind::Word, "text.insert"),
+        (Kind::Sheet, "file.exportPdf"),
+        (Kind::Slides, "file.saveBytes"),
+        (Kind::Pdf, "page_add_text"),
+    ] {
+        check_deferred_command(kind, command, &json!({})).unwrap();
+    }
+}
+
+#[test]
+fn dry_runs_and_failed_batches_cannot_publish_engine_writes() {
+    let temp = tempfile::tempdir().unwrap();
+    let d = temp.path();
+    ok(d, &["create", "input.docx", "--dry-run"]);
+    assert!(!d.join("input.docx").exists());
+    ok(d, &["create", "input.docx"]);
+    let original = std::fs::read(d.join("input.docx")).unwrap();
+    let output = d.join("out.docx");
+    let params = json!({"path": output}).to_string();
+    ok(d, &["export", "input.docx", "out.docx", "--dry-run"]);
+    assert!(!output.exists());
+    let (_, error) = err(
+        d,
+        &[
+            "run",
+            "input.docx",
+            "file.save",
+            "--params",
+            &params,
+            "--dry-run",
+        ],
+        "",
+    );
+    assert_eq!(error["code"], "invalid_params");
+    assert!(!output.exists());
+    let (_, error) = err(
+        d,
+        &[
+            "run",
+            "input.docx",
+            "file.save",
+            "--params",
+            &params,
+            "--out",
+            "copy.docx",
+        ],
+        "",
+    );
+    assert_eq!(error["code"], "invalid_params");
+    assert!(!output.exists() && !d.join("copy.docx").exists());
+    let (_, error) = err(
+        d,
+        &[
+            "run",
+            "input.docx",
+            "text.insert",
+            "text=copy",
+            "--out",
+            "input.docx",
+        ],
+        "",
+    );
+    assert_eq!(error["code"], "invalid_path");
+    let batch = json!([
+        {"command":"text.insert","params":{"text":"draft"}},
+        {"command":"file.save","params":{"path":d.join("input.docx")}},
+        {"command":"file.exportPdf","params":{"path":d.join("escaped.pdf")}},
+        {"command":"not.a.command"}
+    ]);
+    let (_, error) = err(
+        d,
+        &["batch", "input.docx", "--keep-going"],
+        &batch.to_string(),
+    );
+    assert_eq!(error["code"], "batch_failed");
+    assert_eq!(error["details"]["results"][1]["status"], "failed");
+    assert!(!d.join("escaped.pdf").exists());
+    assert_eq!(std::fs::read(d.join("input.docx")).unwrap(), original);
+}
+
+#[test]
+fn export_protects_its_source_and_reports_the_published_path() {
+    let temp = tempfile::tempdir().unwrap();
+    let d = temp.path();
+    ok(d, &["create", "input.docx"]);
+    ok(d, &["run", "input.docx", "text.insert", "text=report"]);
+    let original = std::fs::read(d.join("input.docx")).unwrap();
+    let (_, error) = err(d, &["export", "input.docx", "input.docx"], "");
+    assert_eq!(error["code"], "invalid_path");
+    let result = ok(d, &["export", "input.docx", "output.txt"]);
+    assert_eq!(result["output"], json!(d.join("output.txt")));
+    assert_eq!(result["result"]["path"], result["output"]);
+    assert_eq!(
+        std::fs::read_to_string(d.join("output.txt"))
+            .unwrap()
+            .trim(),
+        "report"
+    );
+    assert_eq!(std::fs::read(d.join("input.docx")).unwrap(), original);
+    assert_eq!(std::fs::read_dir(d).unwrap().count(), 2);
+}
+
+#[cfg(unix)]
+#[test]
+fn aliased_destinations_and_read_only_files_are_protected() {
+    use std::os::unix::fs::{PermissionsExt, symlink};
+    let temp = tempfile::tempdir().unwrap();
+    let d = temp.path();
+    ok(d, &["create", "input.docx"]);
+    let source = d.join("input.docx");
+    let original = std::fs::read(&source).unwrap();
+    let alias = d.join("link.docx");
+    symlink("input.docx", &alias).unwrap();
+    err(d, &["export", "input.docx", "link.docx"], "");
+    err(
+        d,
+        &[
+            "run",
+            "input.docx",
+            "text.insert",
+            "text=x",
+            "--out",
+            "link.docx",
+        ],
+        "",
+    );
+    assert_eq!(std::fs::read(&source).unwrap(), original);
+    assert!(alias.is_symlink());
+    let broken = d.join("broken.docx");
+    symlink("missing.docx", &broken).unwrap();
+    err(d, &["create", "broken.docx", "--force"], "");
+    assert!(broken.is_symlink());
+    std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o444)).unwrap();
+    err(d, &["run", "input.docx", "text.insert", "text=x"], "");
+    err(d, &["create", "input.docx", "--force"], "");
+    assert_eq!(std::fs::read(&source).unwrap(), original);
+    std::fs::set_permissions(&source, std::fs::Permissions::from_mode(0o640)).unwrap();
+    ok(d, &["run", "link.docx", "text.insert", "text=updated"]);
+    assert!(alias.is_symlink());
+    assert_eq!(
+        source.metadata().unwrap().permissions().mode() & 0o777,
+        0o640
+    );
+    assert_eq!(
+        ok(d, &["get", "input.docx", "/body/p[1]"])["text"],
+        "updated"
+    );
+}
+
+#[test]
 fn commands_lists_and_explains() {
     let d = tempfile::tempdir().unwrap();
     let d = d.path();

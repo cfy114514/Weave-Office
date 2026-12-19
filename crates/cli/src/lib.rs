@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
 
-use engines::{Doc, Kind};
+use engines::{Doc, Kind, check_deferred_command};
 use error::CliError;
 
 /// The verbs the CLI answers. `weave-office <verb>` runs the CLI instead of the app.
@@ -60,7 +60,7 @@ Discovering
 Options
   --json          Answer in JSON: {\"ok\":true,\"data\":…} or {\"ok\":false,\"error\":{code,message,suggestion}}
   --out FILE      set/add/remove/run/batch: save to FILE instead of changing the original
-  --dry-run       set/add/remove/run/batch: run the commands but write nothing
+  --dry-run       Run edits without saving. For create/export, check paths only
   --keep-going    batch: run every command even after one fails (still writes nothing on failure)
   --save          run/batch: write the file even when the commands changed nothing
   --password PW   Open a password-protected file
@@ -426,16 +426,18 @@ fn dispatch(o: &Opts, input: &mut dyn Read) -> Result<Reply, CliError> {
         "run" => run_cmd(o),
         "batch" => batch_cmd(o, input),
         "export" => {
-            let mut doc = open(o, 1)?;
+            let source = Path::new(o.arg(1, "file")?);
             let out = PathBuf::from(o.arg(2, "output file")?);
             o.no_more(3)?;
-            let r = doc.export(&out, o.page)?;
-            if !out.is_file() {
-                return Err(CliError::new(
-                    "engine",
-                    format!("{}: nothing was written", out.display()),
-                ));
+            let mut doc = open(o, 1)?;
+            let target = save::check_copy(source, &out)?;
+            if o.dry_run {
+                return Ok(
+                    Reply::text(json!({"output":out, "dry_run":true}), String::new())
+                        .note("dry run: checked paths, no export performed"),
+                );
             }
+            let r = target.export(&mut doc, o.page)?;
             Ok(
                 Reply::text(json!({"output": out, "result": r}), String::new())
                     .note(format!("wrote {}", out.display())),
@@ -487,15 +489,17 @@ fn help(o: &Opts) -> Result<Reply, CliError> {
 fn create(o: &Opts) -> Result<Reply, CliError> {
     let file = PathBuf::from(o.arg(1, "file")?);
     o.no_more(2)?;
-    if file.exists() && !o.force {
-        return Err(
-            CliError::new("exists", format!("{} already exists", file.display()))
-                .suggest("pass --force to replace it"),
-        );
-    }
+    let target = save::target(&file, o.force)?;
     let kind = Kind::from_path(&file)?;
     let mut doc = Doc::blank(kind, o.template.as_deref())?;
-    save::save_doc(&mut doc, &file)?;
+    if o.dry_run {
+        return Ok(Reply::text(
+            json!({"file":file, "kind":kind.name(), "dry_run":true}),
+            String::new(),
+        )
+        .note("dry run: nothing written"));
+    }
+    target.save(&mut doc)?;
     Ok(
         Reply::text(json!({"file": file, "kind": kind.name()}), String::new())
             .note(format!("created {}", file.display())),
@@ -648,6 +652,9 @@ fn run_cmd(o: &Opts) -> Result<Reply, CliError> {
     o.no_more(3)?;
     let params = params_of(o)?;
     let mut doc = Doc::open(&file, o.password.as_deref())?;
+    if o.dry_run || o.out.is_some() {
+        check_deferred_command(doc.kind(), &id, &params)?;
+    }
     let result = doc.execute(&id, params)?;
     let saved = finish(o, &mut doc, &file)?;
     let mut reply = Reply::data(json!({"command": id, "result": result, "saved": saved}));
@@ -665,7 +672,7 @@ fn finish(o: &Opts, doc: &mut Doc, file: &Path) -> Result<Option<PathBuf>, CliEr
         return Ok(None);
     }
     if let Some(out) = &o.out {
-        save::save_doc(doc, out)?;
+        save::check_copy(file, out)?.save(doc)?;
         return Ok(Some(out.clone()));
     }
     if o.save || doc.dirty() {
@@ -791,7 +798,10 @@ impl Item {
     }
     fn apply(&self, doc: &mut Doc) -> Result<Value, CliError> {
         match self {
-            Item::Command(id, params) => doc.execute(id, params.clone()),
+            Item::Command(id, params) => {
+                check_deferred_command(doc.kind(), id, params)?;
+                doc.execute(id, params.clone())
+            }
             Item::Get(p) => view::get(doc, p),
             Item::Set(p, props) => edit::set(doc, p, props),
             Item::Add {
