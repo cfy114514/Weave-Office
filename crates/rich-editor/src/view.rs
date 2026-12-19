@@ -25,6 +25,8 @@ pub struct Cache {
     pub(crate) page: Option<(f32, Page)>,
     /// Computed styles of the document's nodes.
     pub(crate) styles: Option<Vec<crate::style::Style>>,
+    /// Four formatting toggles share one traversal of the selected text.
+    pub(crate) selected_style: Option<(Selection, [bool; 4])>,
     /// Cached with the viewport's current fonts and DPI, like the page's glyphs.
     font_probe: Option<std::sync::Arc<egui::Galley>>,
     /// Characters on the page (for the status bar).
@@ -292,9 +294,8 @@ fn pointer(app: &mut RichApp, ui: &Ui, response: &egui::Response, origin: Pos2) 
     let shift = ui.input(|i| i.modifiers.shift);
     if response.triple_clicked() {
         let block = edit::block_of(doc, pos);
-        let mut doc = doc.clone();
-        let start = edit::start_of(&mut doc, block);
-        let end = edit::end_of(&doc, block);
+        let start = edit::start_of(doc, block);
+        let end = edit::end_of(doc, block);
         app.cache.selection = Some(Selection {
             anchor: start,
             focus: end,
@@ -484,12 +485,11 @@ fn move_caret(app: &mut RichApp, how: Move, extend: bool) {
     }
     let target = match how {
         Move::DocumentEdge(end) => {
-            let mut copy = doc.clone();
-            let body = copy.body();
+            let body = doc.body();
             if end {
-                Some(edit::end_of(&copy, body))
+                Some(edit::end_of(doc, body))
             } else {
-                Some(edit::start_of(&mut copy, body))
+                Some(edit::start_of(doc, body))
             }
         }
         _ => {
@@ -546,8 +546,9 @@ fn paint_selection(
     } else {
         Color32::from_rgba_unmultiplied(120, 120, 120, 50)
     };
-    for (item, range) in caret::selected(page, doc, sel.anchor, sel.focus) {
-        for rect in caret::range_rects(page, item, range) {
+    let clip = painter.clip_rect().translate(-offset);
+    for (item, range) in caret::selected_in(page, doc, sel.anchor, sel.focus, clip) {
+        for rect in caret::range_rects_in(page, item, range, clip) {
             painter.rect_filled(rect.translate(offset), 0.0, highlight);
         }
     }

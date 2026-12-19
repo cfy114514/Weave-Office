@@ -5,7 +5,7 @@
 //! applies the difference to the text as one edit, so undo, saving and the source view all
 //! keep working on the text. The edited tree is kept (not parsed again) so the selection's
 //! nodes stay valid; a change made elsewhere (undo, the source view) parses the text again
-//! and carries the selection over by path.
+//! and carries the selection over by text position or tree path.
 
 use crate::RichApp;
 use crate::dom::{Document, ROOT};
@@ -93,30 +93,66 @@ impl Toggle {
     }
 }
 
+/// A formatting edit can split one text node into many or wrap it in a
+/// span. On undo/redo those paths disappear, but positions in the unchanged
+/// text stream still identify the same characters. Other source edits keep
+/// using the structural anchors, clamped to valid UTF-8 boundaries.
+fn remap_selection(old: &Document, new: &Document, sel: Selection) -> Option<Selection> {
+    fn runs(doc: &Document) -> Vec<(usize, &str)> {
+        doc.descendants(ROOT)
+            .into_iter()
+            .filter_map(|node| doc.text(node).map(|s| (node, s)))
+            .collect()
+    }
+    fn remap(from: &[(usize, &str)], to: &[(usize, &str)], pos: Pos) -> Option<Pos> {
+        let i = from.iter().position(|&(node, _)| node == pos.node)?;
+        let mut n = pos.offset + from[..i].iter().map(|(_, s)| s.len()).sum::<usize>();
+        for &(node, text) in to {
+            // At a formatting boundary, stay on the same side as the old caret.
+            if n < text.len() || (n == text.len() && pos.offset > 0) {
+                return Some(Pos::new(node, n));
+            }
+            n -= text.len();
+        }
+        None
+    }
+    if old.text(sel.anchor.node).is_some() && old.text(sel.focus.node).is_some() {
+        let before = runs(old);
+        let after = runs(new);
+        if before
+            .iter()
+            .flat_map(|(_, s)| s.bytes())
+            .eq(after.iter().flat_map(|(_, s)| s.bytes()))
+            && let (Some(anchor), Some(focus)) = (
+                remap(&before, &after, sel.anchor),
+                remap(&before, &after, sel.focus),
+            )
+        {
+            return Some(Selection { anchor, focus });
+        }
+    }
+    Some(Selection {
+        anchor: Anchor::of(old, sel.anchor).resolve(new)?,
+        focus: Anchor::of(old, sel.focus).resolve(new)?,
+    })
+}
+
 impl RichApp {
     /// Parse the text again if it changed outside the design view, carrying the selection.
     pub(crate) fn sync_document(&mut self) {
         if self.cache.doc.is_some() && self.cache.generation == self.source.generation() {
             return;
         }
-        let anchors = match (&self.cache.doc, self.cache.selection) {
-            (Some(doc), Some(sel)) => {
-                Some((Anchor::of(doc, sel.anchor), Anchor::of(doc, sel.focus)))
-            }
-            _ => None,
-        };
         let doc = Document::parse(self.source.text());
         self.cache.has_scripts = doc.has_scripts_or_stylesheets();
-        self.cache.selection = anchors.and_then(|(a, f)| {
-            Some(Selection {
-                anchor: a.resolve(&doc)?,
-                focus: f.resolve(&doc)?,
-            })
-        });
+        if let (Some(old), Some(sel)) = (&self.cache.doc, self.cache.selection) {
+            self.cache.selection = remap_selection(old, &doc, sel);
+        }
         self.cache.doc = Some(doc);
         self.cache.generation = self.source.generation();
         self.cache.page = None;
         self.cache.styles = None;
+        self.cache.selected_style = None;
     }
 
     /// The parsed document (parsed again if the text changed).
@@ -130,7 +166,14 @@ impl RichApp {
     }
 
     pub fn set_selection(&mut self, selection: Option<Selection>) {
-        self.cache.selection = selection;
+        self.sync_document();
+        let doc = self.cache.doc.as_ref().expect("synced");
+        self.cache.selection = selection.and_then(|sel| {
+            Some(Selection {
+                anchor: sel.anchor.clamped(doc)?,
+                focus: sel.focus.clamped(doc)?,
+            })
+        });
     }
 
     /// The selection, or a caret at the start of the body when there is none.
@@ -177,6 +220,7 @@ impl RichApp {
         self.cache.generation = self.source.generation();
         self.cache.page = None;
         self.cache.styles = None;
+        self.cache.selected_style = None;
         self.cache.has_scripts = self
             .cache
             .doc
@@ -302,7 +346,28 @@ impl RichApp {
         if sel.is_empty() {
             return styles.get(sel.focus.node).is_some_and(|s| toggle.is_on(s));
         }
-        edit::all_text_with(doc, styles, sel.anchor, sel.focus, |s| toggle.is_on(s))
+        if let Some((selection, on)) = self.cache.selected_style
+            && selection == sel
+        {
+            return on[toggle as usize];
+        }
+        let mut on = [true; 4];
+        let active = edit::all_text_with(doc, styles, sel.anchor, sel.focus, |s| {
+            for t in [
+                Toggle::Bold,
+                Toggle::Italic,
+                Toggle::Underline,
+                Toggle::Strike,
+            ] {
+                on[t as usize] &= t.is_on(s);
+            }
+            on.contains(&true)
+        });
+        if !active {
+            on = [false; 4];
+        }
+        self.cache.selected_style = Some((sel, on));
+        on[toggle as usize]
     }
 
     /// Bold, italic, underline or strikethrough on or off for the selected text.
@@ -405,6 +470,11 @@ impl RichApp {
         let value = params.get("value").and_then(Value::as_str);
         match id {
             "edit.selectAll" => self.select_all(),
+            "edit.undo" | "edit.redo" => {
+                let result = self.source.command(id, params.clone());
+                self.sync_document();
+                return Some(result);
+            }
             "format.bold" => self.toggle(Toggle::Bold),
             "format.italic" => self.toggle(Toggle::Italic),
             "format.underline" => self.toggle(Toggle::Underline),
@@ -596,5 +666,73 @@ mod tests {
         app.select_all();
         app.type_text("new");
         assert_eq!(app.text(), "<body><h1>new</h1></body>");
+    }
+
+    #[test]
+    fn selected_style_tracks_selection_content_undo_and_all_four_toggles() {
+        let mut app = app("<p><b><i><u><s>中文</s></u></i></b>xyz</p>");
+        let toggles = [
+            Toggle::Bold,
+            Toggle::Italic,
+            Toggle::Underline,
+            Toggle::Strike,
+        ];
+        let read = |app: &mut RichApp| toggles.map(|t| app.is_on(t));
+        app.select_all();
+        assert_eq!(read(&mut app), [false; 4]);
+        caret_in(&mut app, "中文", 0);
+        let start = app.selection().unwrap().focus;
+        let selection = Selection {
+            anchor: Pos::new(start.node, "中文".len()),
+            focus: start,
+        };
+        app.set_selection(Some(selection));
+        assert_eq!(read(&mut app), [true; 4]);
+        assert_eq!(app.copy_selection().unwrap().1, "中文");
+        app.toggle(Toggle::Bold);
+        assert_eq!(read(&mut app), [false, true, true, true]);
+        app.command("edit.undo", json!({})).unwrap();
+        assert_eq!(app.copy_selection().unwrap().1, "中文");
+        assert_eq!(read(&mut app), [true; 4]);
+        app.command("edit.redo", json!({})).unwrap();
+        assert_eq!(read(&mut app), [false, true, true, true]);
+        assert_eq!(app.copy_selection().unwrap().1, "中文");
+        app.select_all();
+        assert_eq!(read(&mut app), [false; 4]);
+    }
+
+    #[test]
+    fn formatting_undo_keeps_a_partial_unicode_selection_when_text_nodes_merge() {
+        let mut app = app("<p>Start 中🙂文 end</p>");
+        caret_in(&mut app, "中", 0);
+        let start = app.selection().unwrap().focus;
+        let end = Pos::new(start.node, start.offset + "中🙂文".len());
+        app.set_selection(Some(Selection {
+            anchor: start,
+            focus: end,
+        }));
+        app.toggle(Toggle::Italic);
+        assert!(app.is_on(Toggle::Italic));
+        for id in ["edit.undo", "edit.redo", "edit.undo"] {
+            app.command(id, json!({})).unwrap();
+            assert_eq!(app.copy_selection().unwrap().1, "中🙂文");
+            assert_eq!(app.is_on(Toggle::Italic), id == "edit.redo");
+        }
+        app.type_text("替换");
+        assert_eq!(app.text(), "<p>Start 替换 end</p>");
+    }
+
+    #[test]
+    fn an_explicit_selection_never_splits_a_character_or_uses_an_absent_node() {
+        let mut app = app("<p>á🙂</p>");
+        caret_in(&mut app, "á", 0);
+        let node = app.selection().unwrap().focus.node;
+        app.set_selection(Some(Selection {
+            anchor: Pos::new(node, 1),
+            focus: Pos::new(node, usize::MAX),
+        }));
+        assert_eq!(app.copy_selection().unwrap().1, "á🙂");
+        app.set_selection(Some(Selection::caret(Pos::new(usize::MAX, 0))));
+        assert!(app.selection().is_none());
     }
 }

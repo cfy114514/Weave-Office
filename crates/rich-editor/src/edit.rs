@@ -8,6 +8,9 @@ use crate::dom::{Document, Kind, NodeId, ROOT, is_void};
 use crate::style;
 use std::cmp::Ordering;
 
+mod order;
+use order::Order;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Pos {
     pub node: NodeId,
@@ -17,6 +20,15 @@ pub struct Pos {
 impl Pos {
     pub fn new(node: NodeId, offset: usize) -> Self {
         Self { node, offset }
+    }
+
+    pub(crate) fn clamped(self, doc: &Document) -> Option<Self> {
+        let node = doc.nodes.get(self.node)?;
+        let offset = match doc.text(self.node) {
+            Some(t) => t.floor_char_boundary(self.offset),
+            None => self.offset.min(node.children.len()),
+        };
+        Some(Self::new(self.node, offset))
     }
 }
 
@@ -38,17 +50,7 @@ impl Anchor {
     /// The position in `doc`, clamped to what exists.
     pub fn resolve(&self, doc: &Document) -> Option<Pos> {
         let node = doc.at_path(&self.path)?;
-        let max = match doc.text(node) {
-            Some(text) => {
-                let mut offset = self.offset.min(text.len());
-                while !text.is_char_boundary(offset) {
-                    offset -= 1;
-                }
-                return Some(Pos::new(node, offset));
-            }
-            None => doc.children(node).len(),
-        };
-        Some(Pos::new(node, self.offset.min(max)))
+        Pos::new(node, self.offset).clamped(doc)
     }
 }
 
@@ -126,6 +128,9 @@ fn key(doc: &Document, pos: Pos) -> Vec<i64> {
 }
 
 pub fn compare(doc: &Document, a: Pos, b: Pos) -> Ordering {
+    if a.node == b.node {
+        return a.offset.cmp(&b.offset);
+    }
     key(doc, a).cmp(&key(doc, b))
 }
 
@@ -138,16 +143,19 @@ pub fn ordered(doc: &Document, a: Pos, b: Pos) -> (Pos, Pos) {
     }
 }
 
+fn is_leaf(doc: &Document, id: NodeId) -> bool {
+    match &doc.node(id).kind {
+        Kind::Text(_) => true,
+        Kind::Element { name, .. } => is_void(name),
+        _ => false,
+    }
+}
+
 /// Leaves in document order: text nodes and void elements (pictures, line breaks).
-fn leaves(doc: &Document, root: NodeId) -> Vec<NodeId> {
+fn leaves(doc: &Document, root: NodeId) -> impl DoubleEndedIterator<Item = NodeId> + '_ {
     doc.descendants(root)
         .into_iter()
-        .filter(|&id| match &doc.node(id).kind {
-            Kind::Text(_) => true,
-            Kind::Element { name, .. } => is_void(name),
-            _ => false,
-        })
-        .collect()
+        .filter(|&id| is_leaf(doc, id))
 }
 
 /// Text that layout throws away: whitespace between blocks.
@@ -283,32 +291,23 @@ pub fn delete_range(doc: &mut Document, a: Pos, b: Pos) -> Pos {
     caret
 }
 
-/// The position just before any node, and just after it.
-fn node_start(doc: &Document, id: NodeId) -> Pos {
-    if doc.text(id).is_some() {
-        return Pos::new(id, 0);
-    }
-    Pos::new(
-        doc.node(id).parent.unwrap_or(ROOT),
-        doc.index_in_parent(id).unwrap_or(0),
-    )
-}
-
-fn node_end(doc: &Document, id: NodeId) -> Pos {
-    if let Some(text) = doc.text(id) {
-        return Pos::new(id, text.len());
-    }
-    Pos::new(
-        doc.node(id).parent.unwrap_or(ROOT),
-        doc.index_in_parent(id).map_or(0, |i| i + 1),
-    )
-}
-
 /// Remove what lies between two positions, without merging paragraphs: the ends of the two
 /// boundary text nodes and every node wholly inside. Whitespace between blocks stays, so the
 /// source keeps its line breaks.
 fn remove_between(doc: &mut Document, start: Pos, end: Pos) {
-    let (sk, ek) = (key(doc, start), key(doc, end));
+    if start == end {
+        return;
+    }
+    if start.node == end.node
+        && let Some(text) = doc.text_mut(start.node)
+    {
+        if start.offset < end.offset {
+            text.replace_range(start.offset..end.offset, "");
+        }
+        return;
+    }
+    let order = Order::new(doc);
+    let (sk, ek) = (order.key(start), order.key(end));
     if sk >= ek {
         return;
     }
@@ -317,10 +316,8 @@ fn remove_between(doc: &mut Document, start: Pos, end: Pos) {
     let mut stack = vec![ROOT];
     while let Some(node) = stack.pop() {
         if node != ROOT {
-            let (b, a) = (
-                key(doc, node_start(doc, node)),
-                key(doc, node_end(doc, node)),
-            );
+            let span = order.span(node);
+            let (b, a) = (span.start, span.end);
             if a <= sk || b >= ek {
                 continue;
             }
@@ -338,21 +335,13 @@ fn remove_between(doc: &mut Document, start: Pos, end: Pos) {
         }
         stack.extend(doc.children(node).iter().rev());
     }
-    if start.node == end.node {
-        if let Some(text) = doc.text_mut(start.node) {
-            text.replace_range(start.offset..end.offset, "");
-        }
-    } else {
-        if let Some(text) = doc.text_mut(start.node) {
-            text.truncate(start.offset);
-        }
-        if let Some(text) = doc.text_mut(end.node) {
-            text.replace_range(..end.offset, "");
-        }
+    if let Some(text) = doc.text_mut(start.node) {
+        text.truncate(start.offset);
     }
-    for node in doomed {
-        doc.detach(node);
+    if let Some(text) = doc.text_mut(end.node) {
+        text.replace_range(..end.offset, "");
     }
+    doc.detach_many(&doomed);
 }
 
 /// Move `from`'s content to the end of `into` and remove `from` (and wrappers it leaves empty).
@@ -461,11 +450,12 @@ pub fn backward_range(doc: &Document, pos: Pos) -> Option<(Pos, Pos)> {
             .map_or(0, |(i, _)| i);
         return Some((Pos::new(pos.node, previous), pos));
     }
-    let here = key(doc, pos);
+    let order = Order::new(doc);
+    let here = order.key(pos);
     let block = block_of(doc, pos);
-    let leaf = leaves(doc, ROOT).into_iter().rfind(|&l| {
+    let leaf = order.leaves().rfind(|&l| {
         !is_collapsible(doc, l)
-            && key(doc, after(doc, l)) <= here
+            && order.span(l).end <= here
             && doc.text(l).is_none_or(|t| !t.is_empty())
     })?;
     let leaf_block = block_of(doc, before(doc, leaf));
@@ -490,13 +480,14 @@ pub fn forward_range(doc: &Document, pos: Pos) -> Option<(Pos, Pos)> {
         let next = text[pos.offset..].chars().next().map_or(0, char::len_utf8);
         return Some((pos, Pos::new(pos.node, pos.offset + next)));
     }
-    let here = key(doc, pos);
+    let order = Order::new(doc);
+    let here = order.key(pos);
     let block = block_of(doc, pos);
-    let leaf = leaves(doc, ROOT)
-        .into_iter()
+    let leaf = order
+        .leaves()
         .filter(|&l| !is_collapsible(doc, l))
         .filter(|&l| doc.text(l).is_none_or(|t| !t.is_empty()))
-        .find(|&l| key(doc, before(doc, l)) >= here)?;
+        .find(|&l| order.span(l).start >= here)?;
     let leaf_block = block_of(doc, before(doc, leaf));
     if leaf_block != block && !doc.contains(block, leaf_block) {
         return Some((pos, before(doc, leaf)));
@@ -580,9 +571,8 @@ fn split_to(doc: &mut Document, pos: Pos, until: NodeId) -> (NodeId, usize) {
 }
 
 /// The first caret position inside `id`.
-pub fn start_of(doc: &mut Document, id: NodeId) -> Pos {
+pub fn start_of(doc: &Document, id: NodeId) -> Pos {
     match leaves(doc, id)
-        .into_iter()
         .find(|&l| !is_collapsible(doc, l) || doc.text(l).is_some_and(str::is_empty))
     {
         Some(leaf) => before(doc, leaf),
@@ -592,10 +582,7 @@ pub fn start_of(doc: &mut Document, id: NodeId) -> Pos {
 
 /// The last caret position inside `id`.
 pub fn end_of(doc: &Document, id: NodeId) -> Pos {
-    match leaves(doc, id)
-        .into_iter()
-        .rfind(|&l| !is_collapsible(doc, l))
-    {
+    match leaves(doc, id).rfind(|&l| !is_collapsible(doc, l)) {
         Some(leaf) if doc.name(leaf) == Some("br") => before(doc, leaf),
         Some(leaf) => after(doc, leaf),
         None => Pos::new(id, doc.children(id).len()),
@@ -674,12 +661,16 @@ fn covered_text(doc: &mut Document, start: Pos, end: Pos) -> Vec<NodeId> {
         }
         start = Pos::new(new, 0);
     }
-    let start_key = key(doc, start);
-    let end_key = key(doc, end);
-    leaves(doc, ROOT)
-        .into_iter()
+    let order = Order::new(doc);
+    let start_key = order.key(start);
+    let end_key = order.key(end);
+    order
+        .leaves()
         .filter(|&l| doc.text(l).is_some_and(|t| !t.is_empty()) && !is_collapsible(doc, l))
-        .filter(|&l| key(doc, before(doc, l)) >= start_key && key(doc, after(doc, l)) <= end_key)
+        .filter(|&l| {
+            let span = order.span(l);
+            span.start >= start_key && span.end <= end_key
+        })
         .collect()
 }
 
@@ -735,23 +726,24 @@ pub fn all_text<F: Fn(&style::Style) -> bool>(doc: &Document, a: Pos, b: Pos, te
 }
 
 /// [`all_text`] with the document's computed styles at hand.
-pub fn all_text_with<F: Fn(&style::Style) -> bool>(
+pub fn all_text_with<F: FnMut(&style::Style) -> bool>(
     doc: &Document,
     styles: &[style::Style],
     a: Pos,
     b: Pos,
-    test: F,
+    mut test: F,
 ) -> bool {
     let (start, end) = ordered(doc, a, b);
-    let (sk, ek) = (key(doc, start), key(doc, end));
+    let order = Order::new(doc);
+    let (sk, ek) = (order.key(start), order.key(end));
     let mut any = false;
-    for leaf in leaves(doc, ROOT) {
+    for leaf in order.leaves() {
         let Some(text) = doc.text(leaf) else { continue };
         if text.trim().is_empty() {
             continue;
         }
-        let (lb, la) = (key(doc, before(doc, leaf)), key(doc, after(doc, leaf)));
-        if la <= sk || lb >= ek {
+        let span = order.span(leaf);
+        if span.end <= sk || span.start >= ek {
             continue;
         }
         any = true;
@@ -766,15 +758,19 @@ pub fn all_text_with<F: Fn(&style::Style) -> bool>(
 pub fn blocks_in(doc: &Document, a: Pos, b: Pos) -> Vec<NodeId> {
     let (start, end) = ordered(doc, a, b);
     let mut out = vec![block_of(doc, start)];
-    let (sk, ek) = (key(doc, start), key(doc, end));
-    for leaf in leaves(doc, ROOT) {
+    let mut seen = vec![false; doc.nodes.len()];
+    seen[out[0]] = true;
+    let order = Order::new(doc);
+    let (sk, ek) = (order.key(start), order.key(end));
+    for leaf in order.leaves() {
         if is_collapsible(doc, leaf) {
             continue;
         }
-        let k = key(doc, before(doc, leaf));
+        let k = order.span(leaf).start;
         if k >= sk && k < ek {
             let block = block_of(doc, before(doc, leaf));
-            if !out.contains(&block) {
+            if !seen[block] {
+                seen[block] = true;
                 out.push(block);
             }
         }
@@ -808,12 +804,13 @@ pub fn style_blocks(doc: &mut Document, a: Pos, b: Pos, property: &str, value: O
 /// The text of a range, paragraphs on their own lines.
 pub fn range_text(doc: &Document, a: Pos, b: Pos) -> String {
     let (start, end) = ordered(doc, a, b);
-    let (sk, ek) = (key(doc, start), key(doc, end));
+    let order = Order::new(doc);
+    let (sk, ek) = (order.key(start), order.key(end));
     let mut out = String::new();
     let mut last_block = None;
-    for leaf in leaves(doc, ROOT) {
-        let (lb, la) = (key(doc, before(doc, leaf)), key(doc, after(doc, leaf)));
-        if la <= sk || lb >= ek {
+    for leaf in order.leaves() {
+        let span = order.span(leaf);
+        if span.end <= sk || span.start >= ek {
             continue;
         }
         let block = block_of(doc, before(doc, leaf));

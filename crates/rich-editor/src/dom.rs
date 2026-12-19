@@ -174,6 +174,22 @@ impl Document {
         }
     }
 
+    /// Remove a batch in one pass per affected sibling list. In particular
+    /// replacing a long article must not scan the body once per paragraph.
+    pub(crate) fn detach_many(&mut self, ids: &[NodeId]) {
+        let mut parents: Vec<_> = ids
+            .iter()
+            .filter_map(|&id| self.nodes[id].parent.take())
+            .collect();
+        parents.sort_unstable();
+        parents.dedup();
+        for parent in parents {
+            let mut children = std::mem::take(&mut self.nodes[parent].children);
+            children.retain(|&child| self.nodes[child].parent == Some(parent));
+            self.nodes[parent].children = children;
+        }
+    }
+
     /// Put a detached node back as child `index` of `parent`.
     pub fn attach(&mut self, id: NodeId, parent: NodeId, index: usize) {
         self.detach(id);
