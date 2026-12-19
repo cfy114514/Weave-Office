@@ -168,6 +168,7 @@ tests/                宿主回归测试
 ## 文档
 
 - [产品目标与实施规划](PLAN.md)
+- [文本和 HTML 编辑器性能基准](docs/performance.md)
 - [验收记录](docs/acceptance.md)：自动测试、实际操作验证与剩余工作
 - [命令行](docs/cli.md) · [PDF 编辑能力](docs/pdf-capabilities.md) · [字体](docs/fonts.md) · [界面语言](docs/i18n.md)
 - [上游项目、固定版本与接手说明](vendor/README.md)

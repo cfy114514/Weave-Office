@@ -170,6 +170,7 @@ tests/                Host regression tests
 Most project docs are currently in Chinese.
 
 - [Product goals and plan](PLAN.md)
+- [Text and HTML editor performance benchmarks](docs/performance.md)
 - [Acceptance log](docs/acceptance.md): automated tests, hands-on checks and remaining work
 - [Command line](docs/cli.md) · [PDF capabilities](docs/pdf-capabilities.md) · [Fonts](docs/fonts.md) · [UI languages](docs/i18n.md)
 - [Upstream projects, pinned versions and hand-off notes](vendor/README.md)
