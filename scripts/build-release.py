@@ -17,6 +17,8 @@ import tomllib
 ROOT = Path(__file__).resolve().parent.parent
 SCRIPTS = ROOT / "scripts"
 VERSION = tomllib.loads((ROOT / "Cargo.toml").read_text())["package"]["version"]
+# Native machine name and ELF e_machine value.
+LINUX_TARGETS = {"x64": ("x86_64", 62), "arm64": ("aarch64", 183)}
 
 
 def run(*args: str | Path, **kwargs) -> None:
@@ -45,13 +47,14 @@ def prepare(inputs: Path) -> None:
         os.environ[f"{variable}_REQUIRED"] = "1"
 
 
-def linux_archive(executable: Path, inputs: Path, output: Path) -> None:
+def linux_archive(executable: Path, inputs: Path, output: Path, arch: str) -> None:
+    machine, elf_machine = LINUX_TARGETS[arch]
     with executable.open("rb") as stream:
         header = stream.read(20)
-    if header[:6] != b"\x7fELF\x02\x01" or header[18:20] != b"\x3e\x00":
-        raise ValueError("expected a Linux x86-64 executable")
+    if header[:6] != b"\x7fELF\x02\x01" or header[18:20] != elf_machine.to_bytes(2, "little"):
+        raise ValueError(f"expected a Linux {machine} executable")
     check_version(executable)
-    name = f"WeaveOffice-{VERSION}-linux-x64"
+    name = f"WeaveOffice-{VERSION}-linux-{arch}"
     bundle = runpy.run_path(str(SCRIPTS / "build-macos-app.py"))
     with tempfile.TemporaryDirectory(dir=output) as temporary:
         stage = Path(temporary) / name
@@ -64,7 +67,7 @@ def linux_archive(executable: Path, inputs: Path, output: Path) -> None:
         bundle["copy_document_font_notice"](licenses, inputs / "weave-document-fonts")
         bundle["copy_i18n_notices"](licenses, inputs / "craft-i18n")
         (stage / "README.txt").write_text(
-            f"Weave Office {VERSION} for Linux x86-64\n\n"
+            f"Weave Office {VERSION} for Linux {machine}\n\n"
             "Extract the entire archive. From the extracted directory, run ./weave-office\n"
             "in a desktop session with OpenGL and X11 or Wayland support.\n"
             "Run ./weave-office help for the command line. See licenses/ for attribution.\n\n"
@@ -101,7 +104,10 @@ def main() -> None:
         volume = Path(os.environ["WEAVE_DEV_VOLUME"]).resolve(strict=True)
         if work != volume / "DevCache/WeaveOffice" or args.arch == "x86":
             parser.error("macOS requires WEAVE_DEV_VOLUME/DevCache/WeaveOffice and a 64-bit target")
-    elif os.name != "nt" and (sys.platform != "linux" or args.arch != "x64"):
+    elif sys.platform == "linux":
+        if args.arch not in LINUX_TARGETS or os.uname().machine != LINUX_TARGETS[args.arch][0]:
+            parser.error("Linux packages require an x64 or ARM64 host of the requested architecture")
+    elif os.name != "nt":
         parser.error("unsupported platform or architecture")
     work.mkdir(parents=True, exist_ok=True)
     output.mkdir(parents=True, exist_ok=True)
@@ -126,7 +132,7 @@ def main() -> None:
                output / f"WeaveOffice-{VERSION}-macos-{args.arch}.dmg")
     else:
         run("cargo", "build", "--locked", "--offline", "--release", "--bin", "weave-office")
-        linux_archive(work / "target/release/weave-office", work / "inputs", output)
+        linux_archive(work / "target/release/weave-office", work / "inputs", output, args.arch)
 
 
 if __name__ == "__main__":

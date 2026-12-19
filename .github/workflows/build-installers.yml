@@ -24,8 +24,9 @@ jobs:
           - {os: windows, arch: arm64, runner: windows-2025, target: aarch64-pc-windows-msvc}
           - {os: windows, arch: x86, runner: windows-2025, target: i686-pc-windows-msvc}
           - {os: macos, arch: arm64, runner: macos-15, target: aarch64-apple-darwin}
-          - {os: macos, arch: x64, runner: macos-15, target: x86_64-apple-darwin}
+          - {os: macos, arch: x64, runner: macos-15-intel, target: x86_64-apple-darwin}
           - {os: linux, arch: x64, runner: ubuntu-24.04, target: x86_64-unknown-linux-gnu}
+          - {os: linux, arch: arm64, runner: ubuntu-24.04-arm, target: aarch64-unknown-linux-gnu}
     env:
       CARGO_NET_GIT_FETCH_WITH_CLI: "true"
       CARGO_BUILD_JOBS: "3"
@@ -71,7 +72,7 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libxkbcommon-x11-0 libgl1-mesa-dri libgl1 libwayland-dev libx11-dev libxrandr-dev libudev-dev xvfb xauth
+          sudo apt-get install -y libxkbcommon-x11-0 libgl1-mesa-dri libgl1 libwayland-dev libx11-dev libxrandr-dev libudev-dev xvfb xauth unzip
       - name: Verify inputs and build
         shell: bash
         run: |
@@ -91,8 +92,56 @@ jobs:
           $icon = [System.Drawing.Icon]::ExtractAssociatedIcon($file.FullName)
           if (!$icon) { throw "Missing application icon" }
           $icon.Dispose()
+      - name: Check the app from the read-only macOS disk image
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          cd "$RUNNER_TEMP"
+          volume="$RUNNER_TEMP/WeaveTest"
+          hdiutil attach -readonly -nobrowse -mountpoint "$volume" packages/*.dmg
+          trap 'hdiutil detach "$volume"' EXIT
+          app="$volume/Weave Office.app"
+          codesign --verify --deep --strict "$app"
+          "$app/Contents/MacOS/weave-office" --version
+          "$app/Contents/MacOS/weave-office" create example.docx
+          unzip -tq example.docx
+      - name: Check the extracted Linux package
+        if: runner.os == 'Linux'
+        env:
+          LIBGL_ALWAYS_SOFTWARE: "1"
+        run: |
+          cd "$RUNNER_TEMP"
+          tar -xzf packages/*.tar.gz
+          WeaveOffice-*/weave-office --version
+          WeaveOffice-*/weave-office create example.docx
+          unzip -tq example.docx
+          timeout 90s xvfb-run -a WeaveOffice-*/weave-office --smoke-startup
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: package-${{ matrix.os }}-${{ matrix.arch }}
+          path: ${{ runner.temp }}/packages/WeaveOffice-*
+          if-no-files-found: error
+          compression-level: 0
+          retention-days: 7
+
+  test_windows:
+    name: Install Windows ${{ matrix.arch }}
+    needs: package
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: x64, runner: windows-2025}
+          - {arch: x86, runner: windows-2025}
+          - {arch: arm64, runner: windows-11-arm}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: package-windows-${{ matrix.arch }}
+          path: ${{ runner.temp }}/packages
       - name: Install, create a document and uninstall on the disposable Windows runner
-        if: runner.os == 'Windows' && matrix.arch != 'arm64'
         shell: pwsh
         run: |
           $installer = Get-Item "$env:RUNNER_TEMP\packages\*.exe"
@@ -105,32 +154,24 @@ jobs:
           if (!(Test-Path "$dir\licenses\WEAVE-OFFICE-LICENSE.txt")) { throw "Missing licenses" }
           $process = Start-Process $app -ArgumentList @('create', ('"' + $doc + '"')) -Wait -PassThru
           if ($process.ExitCode -ne 0 -or !(Test-Path $doc)) { throw "Document creation failed" }
+          $zip = [System.IO.Compression.ZipFile]::OpenRead($doc)
+          try {
+            if (!$zip.GetEntry('word/document.xml') -or !$zip.GetEntry('[Content_Types].xml')) {
+              throw "Incomplete DOCX"
+            }
+          } finally {
+            $zip.Dispose()
+          }
           $hash = (Get-FileHash $doc).Hash
           $process = Start-Process "$dir\Uninstall.exe" -ArgumentList @('/S', "_?=$dir") -Wait -PassThru
           if ($process.ExitCode -ne 0 -or (Test-Path $app) -or (Get-FileHash $doc).Hash -ne $hash) {
             throw "Uninstall failed or changed the document"
           }
-      - name: Check the extracted Linux package
-        if: runner.os == 'Linux'
-        env:
-          LIBGL_ALWAYS_SOFTWARE: "1"
-        run: |
-          cd "$RUNNER_TEMP"
-          tar -xzf packages/*.tar.gz
-          WeaveOffice-*/weave-office --version
-          timeout 90s xvfb-run -a WeaveOffice-*/weave-office --smoke-startup
-      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
-        with:
-          name: package-${{ matrix.os }}-${{ matrix.arch }}
-          path: ${{ runner.temp }}/packages/WeaveOffice-*
-          if-no-files-found: error
-          compression-level: 0
-          retention-days: 7
 
   attach:
     name: Attach builds and checksums to the draft
     if: inputs.attach_to_draft && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
-    needs: package
+    needs: [package, test_windows]
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     permissions:
@@ -153,7 +194,7 @@ jobs:
           linux=(WeaveOffice-*-linux-x64.tar.gz)
           [[ "${linux[0]}" =~ ^WeaveOffice-([0-9]+\.[0-9]+\.[0-9]+)-linux-x64\.tar\.gz$ ]]
           version="${BASH_REMATCH[1]}"
-          files=(WeaveOffice-"$version"-{linux-x64.tar.gz,macos-{arm64,x64}.dmg,windows-{x64,arm64,x86}-setup.exe})
+          files=(WeaveOffice-"$version"-{linux-{x64,arm64}.tar.gz,macos-{arm64,x64}.dmg,windows-{x64,arm64,x86}-setup.exe})
           for file in "${files[@]}"; do
             [[ -s "$file" && -f "$file" && ! -L "$file" ]]
           done

@@ -4,27 +4,45 @@
 
 The [Build installers workflow](../.github/workflows/build-installers.yml) runs on manual
 dispatch only. It builds the three Windows installers and two macOS disk images listed below,
-plus a portable Linux x86-64 archive. The jobs use the version in the root Cargo manifest,
+plus Linux archives for x86-64 and ARM64. The jobs use the version in the root Cargo manifest,
 the pinned Rust toolchain and the checked font and translation inputs. Windows runners use
 MSVC directly. Linux builders can still use `cargo-xwin` as described below.
 
 To test packaging, choose **Actions → Build installers → Run workflow**. Leave
 `attach_to_draft` unchecked to keep the files in the run's artifacts for seven days.
-The Windows x64 and x86 jobs install the application, create a document, uninstall the
-application and check that the document survives. ARM64 receives static PE and resource
-checks. macOS builds use local ad-hoc signatures and verify the disk images. The Linux job
-extracts the archive and runs the application under a virtual display.
+Each Windows installer is downloaded to a fresh runner. Windows Server runs the x64 and
+x86 installers, and Windows 11 on ARM runs the ARM64 installer. The tests install the
+application, create a DOCX, check its ZIP entries, uninstall the application and check
+that the document is unchanged. Both macOS jobs mount the disk image read-only, verify the
+ad-hoc signature and create a DOCX. The Linux jobs extract the archive, create a DOCX
+and check graphical startup under a virtual display. Each Linux and macOS build runs on
+the corresponding CPU architecture.
 
 To prepare a release, first create an empty draft named `v<version>` with its target set
 to the full commit SHA at the head of the default branch. Run the workflow from that branch
-with `attach_to_draft` checked. After all six jobs pass, a separate job verifies the draft
-target and uploads the six packages and `SHA256SUMS.txt`. It cannot replace existing assets
+with `attach_to_draft` checked. After all checks pass, a separate job verifies the draft
+target and uploads the seven packages and `SHA256SUMS.txt`. It cannot replace existing assets
 or publish a release. Review the checksums, signing status and platform limitations before
 publishing the draft.
 
-## Five-architecture release
+## Local Linux packages
 
-Release installers are two macOS disk images (`arm64`, `x64`) and three Windows NSIS
+On an x86-64 or ARM64 Linux machine with Python 3.11 or newer and the pinned Rust toolchain,
+use the matching architecture and an empty output directory outside the source tree.
+The script prepares the inputs, checks the executable's ELF header and version, and includes
+font and translation notices alongside the application.
+
+~~~sh
+work=$(mktemp -d)
+python3 scripts/build-release.py --arch x64 --work "$work/build" --output "$work/packages"
+~~~
+
+On a native ARM64 host, use `--arch arm64`. The release jobs use Ubuntu 24.04. The executable
+links to system libraries, so check glibc compatibility before distributing to older systems.
+
+## Local macOS and Windows installers
+
+These local instructions cover two macOS disk images (`arm64`, `x64`) and three Windows NSIS
 installers (`x64`, `arm64`, `x86`). All builds use the root Cargo version and the same
 locked dependencies, pinned fonts, translations and bundled attribution.
 
@@ -37,8 +55,8 @@ rustup target add aarch64-apple-darwin x86_64-apple-darwin
 cargo fetch --locked --target aarch64-apple-darwin --target x86_64-apple-darwin
 python3 scripts/build-macos-app.py --target aarch64-apple-darwin --output "$WEAVE_DEV_VOLUME/DevCache/WeaveOffice/packages/arm64/Weave Office.app"
 python3 scripts/build-macos-app.py --target x86_64-apple-darwin --output "$WEAVE_DEV_VOLUME/DevCache/WeaveOffice/packages/x64/Weave Office.app"
-python3 scripts/package-macos-dmg.py --app "$WEAVE_DEV_VOLUME/DevCache/WeaveOffice/packages/arm64/Weave Office.app" --output "$WEAVE_DEV_VOLUME/DevCache/WeaveOffice/packages/WeaveOffice-0.1.3-macos-arm64.dmg"
-python3 scripts/package-macos-dmg.py --app "$WEAVE_DEV_VOLUME/DevCache/WeaveOffice/packages/x64/Weave Office.app" --output "$WEAVE_DEV_VOLUME/DevCache/WeaveOffice/packages/WeaveOffice-0.1.3-macos-x64.dmg"
+python3 scripts/package-macos-dmg.py --app "$WEAVE_DEV_VOLUME/DevCache/WeaveOffice/packages/arm64/Weave Office.app" --output "$WEAVE_DEV_VOLUME/DevCache/WeaveOffice/packages/WeaveOffice-0.1.4-macos-arm64.dmg"
+python3 scripts/package-macos-dmg.py --app "$WEAVE_DEV_VOLUME/DevCache/WeaveOffice/packages/x64/Weave Office.app" --output "$WEAVE_DEV_VOLUME/DevCache/WeaveOffice/packages/WeaveOffice-0.1.4-macos-x64.dmg"
 ```
 
 Windows builds run on the local Linux builder through the SSH alias `jamdebian`,
@@ -91,7 +109,7 @@ This also supports a private SSH signing relay while credentials remain on the M
 Before publishing, run the existing workspace tests, check each executable's
 architecture and dependencies, verify the DMGs, and smoke-test installation,
 launch and uninstall on available runtimes. Document untested architectures and
-OS versions in the release notes. Include `SHA256SUMS.txt` for the five installers.
+OS versions in the release notes. Include all distributed packages in `SHA256SUMS.txt`.
 The default macOS build is ad-hoc signed and not notarized; Windows installers
 are unsigned unless a signing command is supplied. Windows packaging requires
 Python 3.11 or newer for `tomllib`.

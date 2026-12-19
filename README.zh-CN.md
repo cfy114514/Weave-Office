@@ -16,7 +16,7 @@
 
 <p align="center">
   <img alt="Rust 1.95" src="https://img.shields.io/badge/Rust-1.95-orange?logo=rust">
-  <img alt="平台 macOS" src="https://img.shields.io/badge/%E5%B9%B3%E5%8F%B0-macOS-lightgrey?logo=apple">
+  <img alt="Windows、macOS 和 Linux" src="https://img.shields.io/badge/%E5%B9%B3%E5%8F%B0-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey">
   <img alt="UI egui" src="https://img.shields.io/badge/UI-egui-4b8bbe">
   <img alt="AI 友好的命令行" src="https://img.shields.io/badge/AI%20%E5%8F%8B%E5%A5%BD-CLI%20%2B%20JSON-7c5cff">
   <a href="LICENSE"><img alt="许可证 MIT" src="https://img.shields.io/badge/%E8%AE%B8%E5%8F%AF%E8%AF%81-MIT-blue"></a>
@@ -24,6 +24,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/cfy114514/Weave-Office/releases/latest"><b>下载</b></a> ·
   <a href="#功能">功能</a> ·
   <a href="#命令行给-ai-和脚本用">命令行</a> ·
   <a href="#从源码构建">构建</a> ·
@@ -33,6 +34,8 @@
 
 > [!NOTE]
 > 项目仍在积极开发中，还不是可以日常替代成熟办公套件的版本。复杂文档的格式保真、输入法和部分高级流程仍在打磨，当前进度和已知问题见[验收记录](docs/acceptance.md)。
+
+[最新版下载页](https://github.com/cfy114514/Weave-Office/releases/latest)提供桌面安装包、系统要求和 SHA-256 校验值。使用 Intel 或 AMD 处理器的普通 64 位 Windows 电脑请选择 **Windows x64**。Windows 安装包未签名，macOS 应用使用临时签名，未经 Apple 公证。
 
 ## 为什么做 Weave Office
 
@@ -144,7 +147,7 @@ cargo run -p weave-cli --example weave -- help
 cargo test -p weave-cli
 ```
 
-打包 macOS `.app` 见[打包说明](packaging/README.md)，字体输入见[字体说明](docs/fonts.md)。
+Windows、macOS 和 Linux 的构建和验证步骤见[打包说明](packaging/README.md)，所需字体见[字体说明](docs/fonts.md)。
 
 ## 项目结构
 

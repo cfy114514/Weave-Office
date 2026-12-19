@@ -16,7 +16,7 @@
 
 <p align="center">
   <img alt="Rust 1.95" src="https://img.shields.io/badge/Rust-1.95-orange?logo=rust">
-  <img alt="Platform: macOS" src="https://img.shields.io/badge/platform-macOS-lightgrey?logo=apple">
+  <img alt="Windows, macOS and Linux" src="https://img.shields.io/badge/platforms-Windows%20%7C%20macOS%20%7C%20Linux-lightgrey">
   <img alt="UI: egui" src="https://img.shields.io/badge/UI-egui-4b8bbe">
   <img alt="AI-friendly CLI" src="https://img.shields.io/badge/AI--friendly-CLI%20%2B%20JSON-7c5cff">
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-blue"></a>
@@ -24,6 +24,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/cfy114514/Weave-Office/releases/latest"><b>Download</b></a> ·
   <a href="#features">Features</a> ·
   <a href="#command-line-for-ai-agents-and-scripts">Command line</a> ·
   <a href="#build-from-source">Build</a> ·
@@ -33,6 +34,8 @@
 
 > [!NOTE]
 > Weave Office is under active development and is not yet a day-to-day replacement for a mature office suite. Fidelity on complex documents, input methods and some advanced workflows are still being polished. See the [acceptance log](docs/acceptance.md) (Chinese) for current status and known issues.
+
+The [latest release](https://github.com/cfy114514/Weave-Office/releases/latest) includes desktop packages, system requirements and SHA-256 checksums. On most Intel or AMD Windows PCs, choose the **Windows x64** installer. Windows installers are unsigned. The macOS apps use ad-hoc signatures and have not been notarized by Apple.
 
 ## Why Weave Office
 
@@ -144,7 +147,7 @@ cargo run -p weave-cli --example weave -- help
 cargo test -p weave-cli
 ```
 
-For a macOS `.app` see the [packaging notes](packaging/README.md); for font inputs see [fonts](docs/fonts.md).
+See [desktop packaging](packaging/README.md) for Windows, macOS and Linux builds. The [font guide](docs/fonts.md) lists the required font inputs.
 
 ## Project layout
 
