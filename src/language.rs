@@ -103,6 +103,25 @@ pub fn tr(text: &str) -> &str {
         "操作未完成" => "Action could not be completed",
         "确定" => "OK",
         "保存更改？" => "Save changes?",
+        "文件已在外部修改" => "File changed on disk",
+        "磁盘上的版本已更改。另存副本可以保留两个版本。" => {
+            "Another app changed this file. Save a copy to keep both versions."
+        }
+        "磁盘上的文件已更改，请另存为副本。" => {
+            "The file changed on disk. Save a copy to keep your edits."
+        }
+        "找不到原文件" => "Original file missing",
+        "原文件可能已被移动或删除。你可以另存副本，或在原位置重新创建文件。" => {
+            "The file may have been moved or deleted. Save a copy or recreate the file in its original location."
+        }
+        "原路径已指向其他文件" => "File location changed",
+        "保存会影响另一个文件。请为当前修改选择新位置。" => {
+            "This path now points to a different file. Choose a new location to keep your changes."
+        }
+        "覆盖磁盘版本" => "Overwrite",
+        "重新创建" => "Recreate",
+        "另存副本" => "Save a Copy",
+        "{stem} - 副本" => "{stem} - Copy",
         "恢复未保存的文档？" => "Recover unsaved documents?",
         "Weave Office 上次没有正常退出。以下文档有自动保存的副本：" => {
             "Weave Office did not quit normally last time. These documents have automatically saved copies:"

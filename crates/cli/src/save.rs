@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use crate::engines::Doc;
 use crate::error::CliError;
 use serde_json::{Value, json};
+use weave_workspace::DiskVersion;
 
 /// Resolve the destination once so publishing uses the exact path we checked.
 pub(crate) struct Target<'a> {
@@ -16,6 +17,8 @@ pub(crate) struct Target<'a> {
     overwrite: bool,
     path: PathBuf,
     permissions: Option<Permissions>,
+    /// In-place edits must still be replacing the input the engine opened.
+    original: Option<DiskVersion>,
 }
 
 fn exists(path: &Path) -> CliError {
@@ -49,6 +52,7 @@ pub(crate) fn target(path: &Path, overwrite: bool) -> Result<Target<'_>, CliErro
                 overwrite,
                 path: resolved,
                 permissions: Some(meta.permissions()),
+                original: None,
             })
         }
         Err(e) if e.kind() == ErrorKind::NotFound => {
@@ -70,6 +74,7 @@ pub(crate) fn target(path: &Path, overwrite: bool) -> Result<Target<'_>, CliErro
                         .ok_or_else(|| CliError::new("invalid_path", "missing file name"))?,
                 ),
                 permissions: None,
+                original: None,
             })
         }
         Err(e) => Err(CliError::new("io", format!("{}: {e}", path.display()))),
@@ -123,6 +128,13 @@ impl Target<'_> {
         }
         file.sync_all()?;
         drop(file);
+        // Encoding and syncing may take a while. Recheck as late as possible.
+        if let Some(expected) = &self.original
+            && (expected.path() != self.path
+                || DiskVersion::read(path).as_ref().ok() != Some(expected))
+        {
+            return Err(changed(path));
+        }
         let published = if self.overwrite {
             staged.persist(&self.path)
         } else {
@@ -198,6 +210,30 @@ impl Target<'_> {
     }
 }
 
+fn changed(path: &Path) -> CliError {
+    CliError::new(
+        "file_changed",
+        format!("{} changed on disk during editing", path.display()),
+    )
+    .suggest("open the latest version and retry, or write a separate copy with --out")
+}
+
+pub(crate) fn replace(
+    doc: &mut Doc,
+    path: &Path,
+    original: Option<DiskVersion>,
+) -> Result<(), CliError> {
+    let Some(version) = original else {
+        return Err(changed(path));
+    };
+    let mut destination = target(path, true)?;
+    if destination.path != version.path() || destination.permissions.is_none() {
+        return Err(changed(path));
+    }
+    destination.original = Some(version);
+    destination.save(doc)
+}
+
 /// Save a document atomically.
 pub fn save_doc(doc: &mut Doc, path: &Path) -> Result<(), CliError> {
     target(path, true)?.save(doc)
@@ -225,6 +261,73 @@ pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staging_does_not_overwrite_an_external_edit_even_with_matching_length_and_time() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("budget.txt");
+        let mut initial = vec![b'a'; 100_000];
+        std::fs::write(&file, &initial).unwrap();
+        let time = file.metadata().unwrap().modified().unwrap();
+        let mut destination = target(&file, true).unwrap();
+        destination.original = Some(DiskVersion::read(&file).unwrap());
+        initial[52_000] = b'b';
+        let e = destination
+            .publish(|staged| {
+                std::fs::write(staged, b"our version")?;
+                std::fs::write(&file, &initial)?;
+                File::options()
+                    .write(true)
+                    .open(&file)?
+                    .set_modified(time)?;
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(e.code, "file_changed");
+        assert_eq!(std::fs::read(&file).unwrap(), initial);
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+    }
+
+    #[test]
+    fn in_place_edit_never_recreates_a_deleted_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("input.txt");
+        std::fs::write(&file, "old content").unwrap();
+        let original = DiskVersion::read(&file).unwrap();
+        let mut doc = Doc::open(&file, None).unwrap();
+        std::fs::remove_file(&file).unwrap();
+        let e = replace(&mut doc, &file, Some(original)).unwrap_err();
+        assert_eq!(e.code, "file_changed");
+        assert!(!file.exists());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn in_place_edit_does_not_follow_a_retargeted_link_even_if_content_matches() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("input.txt");
+        let a = dir.path().join("a.txt");
+        let b = dir.path().join("b.txt");
+        for path in [&a, &b] {
+            std::fs::write(path, "original").unwrap();
+        }
+        symlink(&a, &file).unwrap();
+        let mut destination = target(&file, true).unwrap();
+        destination.original = Some(DiskVersion::read(&file).unwrap());
+        let e = destination
+            .publish(|staged| {
+                std::fs::write(staged, "ours")?;
+                std::fs::remove_file(&file)?;
+                symlink(&b, &file)?;
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(e.code, "file_changed");
+        for path in [a, b] {
+            assert_eq!(std::fs::read_to_string(path).unwrap(), "original");
+        }
+    }
 
     #[test]
     fn workbook_snapshot_moves_only_after_publication() {

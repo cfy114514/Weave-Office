@@ -1,3 +1,5 @@
+mod save;
+
 use crate::language::{self, UiLanguage, tr};
 use crate::{
     commands::{self, HostRequest, ScaleRequest, SettingsPane, ThemeRequest},
@@ -95,6 +97,7 @@ pub struct WeaveApp {
     actions: VecDeque<Action>,
     close_plan: Option<ClosePlan>,
     close_prompt: Option<TabId>,
+    save_conflict: Option<crate::host::SaveConflict>,
     /// Automatic recovery, when this run keeps copies of unsaved documents.
     recovery: Option<crate::recovery::Recovery>,
     /// Asking whether to reopen what a crashed run left.
@@ -129,6 +132,7 @@ impl WeaveApp {
     }
     fn blocking_dialog_open(&self) -> bool {
         self.restore_prompt
+            || self.save_conflict.is_some()
             || self.close_plan.is_some()
             || self.preferences
             || self.error.is_some()
@@ -166,6 +170,7 @@ impl WeaveApp {
             actions: files.into_iter().map(Action::Open).collect(),
             close_plan: None,
             close_prompt: None,
+            save_conflict: None,
             recovery: None,
             restore_prompt: false,
             last_input: std::time::Instant::now(),
@@ -561,18 +566,7 @@ impl WeaveApp {
             }
             FilePurpose::Save(id) => {
                 if let Some(path) = paths.and_then(|paths| paths.into_iter().next()) {
-                    self.host.save_as(id, &path).map(|_| {
-                        self.reveal_tab = Some(id);
-                        if let Some(path) = self.host.path(id).map(Path::to_path_buf) {
-                            self.remember(path);
-                        }
-                        if self.close_prompt == Some(id) {
-                            self.close_prompt = None;
-                            if let Some(plan) = &mut self.close_plan {
-                                plan.index += 1;
-                            }
-                        }
-                    })
+                    self.save_to(id, &path, None).map(drop)
                 } else {
                     Ok(())
                 }
@@ -603,58 +597,6 @@ impl WeaveApp {
                 ctx,
             ));
         }
-    }
-    fn save(&mut self, id: TabId, save_as: bool) -> Result<bool, String> {
-        if !self.receive_sheet_transfers() {
-            return Err(self.error.clone().unwrap_or_default());
-        }
-        let tab = self.host.workspace.tab(id).ok_or("标签不存在")?;
-        // A text file keeps its own extension; other kinds save in their own format.
-        let own_extension = Path::new(&tab.title)
-            .extension()
-            .and_then(|e| e.to_str())
-            .filter(|_| tab.kind == DocumentKind::PlainText)
-            .map(str::to_owned);
-        let ext = own_extension
-            .as_deref()
-            .unwrap_or(extension(tab.kind))
-            .to_owned();
-        let ext = ext.as_str();
-        let path = if !save_as {
-            tab.path.clone().filter(|p| tab.kind.can_save_to(p))
-        } else {
-            None
-        };
-        let Some(path) = path else {
-            let options = FileDialogOptions {
-                title: tr("保存文件").into(),
-                file_name: format!(
-                    "{}.{}",
-                    Path::new(&tab.title)
-                        .file_stem()
-                        .and_then(|name| name.to_str())
-                        .unwrap_or(&tab.title),
-                    ext
-                ),
-                directory: tab
-                    .path
-                    .as_deref()
-                    .or(self.host.origin(id))
-                    .and_then(|path| path.parent().map(Path::to_path_buf)),
-                filters: if tab.kind == DocumentKind::PlainText {
-                    Vec::new()
-                } else {
-                    vec![(ext.to_uppercase(), vec![ext.into()])]
-                },
-            };
-            self.choose_file(FileDialogMode::Save, options, FilePurpose::Save(id));
-            return Ok(false);
-        };
-        self.host.save_as(id, &path)?;
-        if let Some(path) = self.host.path(id).map(Path::to_path_buf) {
-            self.remember(path);
-        }
-        Ok(true)
     }
     fn receive_sheet_transfers(&mut self) -> bool {
         let pending = self.host.has_sheet_transfers();
@@ -687,7 +629,11 @@ impl WeaveApp {
         }
         let mut deferred_opens = VecDeque::new();
         let mut processed_action = false;
-        while self.close_plan.is_none() && self.file_dialogs.is_empty() && self.error.is_none() {
+        while self.close_plan.is_none()
+            && self.file_dialogs.is_empty()
+            && self.error.is_none()
+            && self.save_conflict.is_none()
+        {
             let Some(action) = self.actions.pop_front() else {
                 break;
             };
@@ -749,12 +695,7 @@ impl WeaveApp {
                     Ok(())
                 }
                 Action::Save(id, save_as) => self.save(id, save_as).map(|_| ()),
-                Action::SaveTo(id, path) => self.host.save_as(id, &path).map(|_| {
-                    self.reveal_tab = Some(id);
-                    if let Some(path) = self.host.path(id).map(Path::to_path_buf) {
-                        self.remember(path);
-                    }
-                }),
+                Action::SaveTo(id, path) => self.save_to(id, &path, None).map(drop),
                 Action::ExportPdf(id, path) => self.export_pdf(id, path),
                 Action::Close(ids, quit) => {
                     self.host.prepare_close(&ids);
@@ -820,6 +761,7 @@ impl WeaveApp {
             return;
         }
         self.print_dialog = None;
+        self.save_conflict = None;
         self.cancel_file_dialogs();
         self.receive_generated();
         let ids: Vec<_> = id.map(|id| vec![id]).unwrap_or_else(|| {
@@ -904,7 +846,7 @@ impl WeaveApp {
         if !self.receive_sheet_transfers() {
             return;
         }
-        if !self.file_dialogs.is_empty() {
+        if !self.file_dialogs.is_empty() || self.save_conflict.is_some() {
             return;
         }
         self.receive_generated();
@@ -2110,6 +2052,10 @@ impl WeaveApp {
             });
     }
     fn dialogs(&mut self, ctx: &egui::Context) {
+        if self.error.is_none() && self.save_conflict.is_some() {
+            self.conflict_dialog(ctx);
+            return;
+        }
         if self.error.is_none() && !self.file_dialogs.is_empty() {
             self.file_dialog(ctx);
             return;
@@ -2367,16 +2313,11 @@ impl WeaveApp {
                         p.index += 1;
                     }
                 }
-                Some(2) => match self.save(id, false) {
-                    Ok(true) => {
-                        self.close_prompt = None;
-                        if let Some(p) = self.close_plan.as_mut() {
-                            p.index += 1;
-                        }
+                Some(2) => {
+                    if let Err(error) = self.save(id, false) {
+                        self.error = Some(error);
                     }
-                    Ok(false) => {}
-                    Err(error) => self.error = Some(error),
-                },
+                }
                 _ => {}
             }
         } else {
@@ -4218,6 +4159,7 @@ mod tests {
             actions: VecDeque::new(),
             close_plan: None,
             close_prompt: None,
+            save_conflict: None,
             recovery: None,
             restore_prompt: false,
             last_input: std::time::Instant::now(),

@@ -17,6 +17,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use serde_json::{Map, Value, json};
+use weave_workspace::DiskVersion;
 
 use engines::{Doc, Kind, Output, check_deferred_command};
 use error::CliError;
@@ -674,6 +675,18 @@ fn params_of(o: &Opts) -> Result<Value, CliError> {
     Ok(Value::Object(base))
 }
 
+fn open_for_edit(o: &Opts, file: &Path) -> Result<(Doc, Option<DiskVersion>), CliError> {
+    let original = if !o.dry_run && o.out.is_none() && file.is_file() {
+        Some(
+            DiskVersion::read(file)
+                .map_err(|e| CliError::new("io", format!("{}: {e}", file.display())))?,
+        )
+    } else {
+        None
+    };
+    Ok((Doc::open(file, o.password.as_deref())?, original))
+}
+
 fn run_cmd(o: &Opts) -> Result<Reply, CliError> {
     let file = PathBuf::from(o.arg(1, "file")?);
     let id = o
@@ -684,12 +697,12 @@ fn run_cmd(o: &Opts) -> Result<Reply, CliError> {
         .to_string();
     o.no_more(3)?;
     let params = params_of(o)?;
-    let mut doc = Doc::open(&file, o.password.as_deref())?;
+    let (mut doc, original) = open_for_edit(o, &file)?;
     if o.dry_run || o.out.is_some() {
         check_deferred_command(doc.kind(), &id, &params)?;
     }
     let result = doc.execute(&id, params)?;
-    let saved = finish(o, &mut doc, &file)?;
+    let saved = finish(o, &mut doc, &file, original)?;
     let reply = if o.json {
         let mut data = json!({"command": id, "saved": saved});
         data["result"] = result;
@@ -705,7 +718,12 @@ fn run_cmd(o: &Opts) -> Result<Reply, CliError> {
 }
 
 /// Save after `run`/`batch`: to `--out`, or in place when something changed (or `--save`).
-fn finish(o: &Opts, doc: &mut Doc, file: &Path) -> Result<Option<PathBuf>, CliError> {
+fn finish(
+    o: &Opts,
+    doc: &mut Doc,
+    file: &Path,
+    original: Option<DiskVersion>,
+) -> Result<Option<PathBuf>, CliError> {
     if let Some(out) = &o.out {
         let target = save::check_copy(file, out)?;
         if o.dry_run {
@@ -716,7 +734,7 @@ fn finish(o: &Opts, doc: &mut Doc, file: &Path) -> Result<Option<PathBuf>, CliEr
         return Ok(Some(out.clone()));
     }
     if !o.dry_run && (o.save || doc.dirty()) {
-        save::save_doc(doc, file)?;
+        save::replace(doc, file, original)?;
         return Ok(Some(file.to_path_buf()));
     }
     Ok(None)
@@ -737,7 +755,7 @@ fn batch_cmd(o: &Opts, input: &mut dyn Read) -> Result<Reply, CliError> {
     };
     let items = parse_batch(&text)?;
     drop(text);
-    let mut doc = Doc::open(&file, o.password.as_deref())?;
+    let (mut doc, original) = open_for_edit(o, &file)?;
     let count = items.len();
     let mut results = Vec::new();
     let mut lines = Vec::new();
@@ -785,7 +803,7 @@ fn batch_cmd(o: &Opts, input: &mut dyn Read) -> Result<Reply, CliError> {
         }
         return Err(e);
     }
-    let saved = finish(o, &mut doc, &file)?;
+    let saved = finish(o, &mut doc, &file, original)?;
     let mut reply = if o.json {
         let mut data = json!({"saved":saved});
         data["results"] = Value::Array(results);
@@ -1007,7 +1025,7 @@ fn edit_cmd(o: &Opts) -> Result<Reply, CliError> {
         Value::Object(m) => m,
         _ => Map::new(),
     };
-    let mut doc = Doc::open(&file, o.password.as_deref())?;
+    let (mut doc, original) = open_for_edit(o, &file)?;
     let result = match verb {
         "set" => edit::set(&mut doc, &path, &props)?,
         "add" => {
@@ -1021,7 +1039,7 @@ fn edit_cmd(o: &Opts) -> Result<Reply, CliError> {
             edit::remove(&mut doc, &path)?
         }
     };
-    let saved = finish(o, &mut doc, &file)?;
+    let saved = finish(o, &mut doc, &file, original)?;
     let mut data = result;
     data["saved"] = json!(saved);
     let text = format!("{} {}", verb, data["path"].as_str().unwrap_or(&path));

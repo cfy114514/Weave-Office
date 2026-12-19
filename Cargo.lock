@@ -8036,6 +8036,7 @@ dependencies = [
  "pdfcraft-automation",
  "serde_json",
  "tempfile",
+ "weave-workspace",
  "wordcraft-doc",
  "wordcraft-engine",
  "wordcraft-render",
@@ -8140,6 +8141,9 @@ dependencies = [
 [[package]]
 name = "weave-workspace"
 version = "0.1.0"
+dependencies = [
+ "sha2 0.11.1",
+]
 
 [[package]]
 name = "web-sys"

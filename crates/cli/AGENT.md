@@ -25,6 +25,10 @@ commands drive the same engines as the editors, so files look exactly as they wi
    `file.save`. Run `export` separately after the edits succeed. Both `--out` and `export`
    require a destination distinct from the input. A dry run of `create`, `export` or an edit
    with `--out` checks the destination path and output format and skips serialization.
+   Before publishing an in-place edit the CLI checks that the input still resolves
+   to the same file and contains the bytes it opened. On `file_changed`, inspect
+   the current document before retrying. An explicit engine command that writes
+   its own files runs outside this check.
 7. Paths are 1-based (`/body/p[1]`, `/slide[1]`, `/page[1]`). **Engine parameters keep each
    engine's own convention**: presentation `index`/`at` parameters are 0-based, PDF `page`
    parameters 1-based, spreadsheet cells A1-style.
