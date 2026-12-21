@@ -349,6 +349,61 @@ fn closing_after_typing_in_one_frame_offers_to_save_the_actual_text() {
     }
 }
 
+/// After dismissing a save prompt, the first edit or Undo must work
+/// without a click. Input while the prompt is visible stays in the prompt.
+#[test]
+fn dismissing_a_save_dialog_returns_input_to_the_document() {
+    use egui::{Event, Key, Modifiers};
+    let press = |key, modifiers| Event::Key {
+        key,
+        physical_key: Some(key),
+        pressed: true,
+        repeat: false,
+        modifiers,
+    };
+    for dialog in ["error", "conflict", "close"] {
+        let (mut running, id) = Running::new(DocumentKind::PlainText);
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("draft.txt");
+        if dialog == "conflict" {
+            assert!(running.app.save_to(id, &path, None).unwrap());
+        }
+        running.click(egui::pos2(260., 114.));
+        running.type_text("draft");
+        let focus = running.ctx.memory(|m| m.focused()).expect("text focus");
+        match dialog {
+            "error" => running.app.error = Some("Encoding failed".into()),
+            "conflict" => {
+                std::fs::write(&path, b"external").unwrap();
+                assert!(!running.app.save_to(id, &path, None).unwrap());
+            }
+            _ => {
+                running.pass(vec![press(Key::W, Modifiers::COMMAND)]);
+            }
+        }
+        running.idle(4);
+        assert!(running.app.blocking_dialog_open(), "{dialog}");
+        running.type_text("not part of the document");
+        let crate::editor::Editor::TextFile(editor) = running.editor(id) else {
+            panic!("expected a text document");
+        };
+        assert_eq!(editor.text(), "draft", "{dialog}");
+        running.pass(vec![press(Key::Escape, Modifiers::NONE)]);
+        assert!(!running.app.host_dialog_open(), "{dialog}");
+        assert_eq!(running.ctx.memory(|m| m.focused()), Some(focus), "{dialog}");
+        running.pass(vec![press(Key::Z, Modifiers::COMMAND)]);
+        running.idle(3);
+        running.type_text("edited");
+        let crate::editor::Editor::TextFile(editor) = running.editor(id) else {
+            panic!("expected a text document");
+        };
+        assert_eq!(editor.text(), "edited", "{dialog}");
+        if dialog == "conflict" {
+            assert_eq!(std::fs::read(path).unwrap(), b"external");
+        }
+    }
+}
+
 /// Back on a spreadsheet after making a presentation: the sheet's ribbon still takes clicks.
 #[test]
 fn a_spreadsheets_ribbon_takes_clicks_after_switching_back_from_a_new_presentation() {

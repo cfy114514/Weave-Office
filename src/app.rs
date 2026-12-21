@@ -119,6 +119,7 @@ pub struct WeaveApp {
     /// The last keyboard or pointer press: copies wait until the person pauses.
     last_input: std::time::Instant,
     close_focus: Option<TabId>,
+    dialog_focus: Option<(TabId, Option<egui::Id>)>,
     error: Option<String>,
     new_picker: bool,
     new_anchor: Option<crate::new_document::Anchor>,
@@ -156,6 +157,40 @@ impl WeaveApp {
             || self.print_dialog.is_some()
             || !self.file_dialogs.is_empty()
     }
+    // Disabled widgets lose keyboard focus. Remember it once per dialog
+    // sequence, including a close prompt followed by a save conflict.
+    // Tab search already handles its own focus before changing documents.
+    fn remember_dialog_focus(&mut self, ctx: &egui::Context) {
+        if self.dialog_focus.is_none()
+            && self.tab_search.is_none()
+            && self.blocking_dialog_open()
+            && self.live_editor()
+        {
+            self.dialog_focus = self.mounted.map(|tab| (tab, ctx.memory(|m| m.focused())));
+        }
+    }
+
+    fn restore_dialog_focus(&mut self, ctx: &egui::Context, was_blocked: bool) {
+        if self.host_dialog_open() {
+            return;
+        }
+        let Some((tab, focus)) = self.dialog_focus.take() else {
+            return;
+        };
+        if self.mounted != Some(tab) || !self.live_editor() {
+            return;
+        }
+        if was_blocked {
+            // A modal shown in this pass can still block widgets in the
+            // next pass. Render the unblocked editor before accepting input.
+            self.dialog_focus = Some((tab, focus));
+            ctx.request_discard("dismissed host dialog");
+        } else if let Some(widget) = focus {
+            ctx.memory_mut(|m| m.request_focus(widget));
+        }
+        ctx.request_repaint();
+    }
+
     fn editor_blocks_host_navigation(&self) -> bool {
         self.host
             .active()
@@ -190,6 +225,7 @@ impl WeaveApp {
             restore_prompt: None,
             last_input: std::time::Instant::now(),
             close_focus: None,
+            dialog_focus: None,
             error: None,
             new_picker: false,
             new_anchor: None,
@@ -2228,6 +2264,7 @@ impl eframe::App for WeaveApp {
         let _ = (frame, bar);
         self.show_recovery_warning(ui);
         let blocked = self.host_dialog_open();
+        self.remember_dialog_focus(&ctx);
         let mut row_commands = Vec::new();
         ui.add_enabled_ui(!self.blocking_dialog_open(), |ui| {
             if self.panes.is_split() {
@@ -2260,7 +2297,10 @@ impl eframe::App for WeaveApp {
         self.receive_generated();
         self.host.sync_dirty();
         self.autosave(&ctx);
+        self.remember_dialog_focus(&ctx);
+        let was_blocked = self.blocking_dialog_open();
         self.dialogs(&ctx);
+        self.restore_dialog_focus(&ctx, was_blocked);
         let title = self
             .host
             .workspace
@@ -3961,6 +4001,7 @@ mod tests {
             restore_prompt: None,
             last_input: std::time::Instant::now(),
             close_focus: None,
+            dialog_focus: None,
             error: None,
             new_picker: false,
             new_anchor: None,
