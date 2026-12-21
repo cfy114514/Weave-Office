@@ -7,7 +7,7 @@ description = "Unified desktop workspace for documents, spreadsheets, presentati
 license = "MIT"
 
 [workspace]
-members = ["crates/workspace", "crates/cli", "crates/pdf-backend", "crates/font-assets", "crates/system-fonts", "crates/ribbon", "crates/text-editor", "crates/rich-editor"]
+members = ["crates/workspace", "crates/cli", "crates/pdf-backend", "crates/font-assets", "crates/system-fonts", "crates/ribbon", "crates/text-format", "crates/text-editor", "crates/rich-editor"]
 exclude = ["integration", "vendor/wordcraft", "vendor/gridcraft", "vendor/deckcraft", "vendor/pdfcraft"]
 resolver = "2"
 

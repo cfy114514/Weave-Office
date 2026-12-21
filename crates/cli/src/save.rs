@@ -2,6 +2,8 @@
 //! Publish only a completed file. The private staging directory stays on the
 //! destination filesystem and is cleaned up even on error or panic.
 
+mod plain;
+
 use std::fs::{File, Permissions};
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -14,10 +16,10 @@ use weave_workspace::DiskVersion;
 /// Resolve the destination once so publishing uses the exact path we checked.
 pub(crate) struct Target<'a> {
     requested: &'a Path,
-    overwrite: bool,
     path: PathBuf,
     permissions: Option<Permissions>,
-    /// In-place edits must still be replacing the input the engine opened.
+    /// None means this path did not exist. Never grant permission to overwrite
+    /// a file that appears while the engine is preparing the output.
     original: Option<DiskVersion>,
 }
 
@@ -33,6 +35,14 @@ fn parent(path: &Path) -> &Path {
 }
 
 pub(crate) fn target(path: &Path, overwrite: bool) -> Result<Target<'_>, CliError> {
+    checked_target(path, overwrite, None)
+}
+
+fn checked_target(
+    path: &Path,
+    overwrite: bool,
+    input: Option<DiskVersion>,
+) -> Result<Target<'_>, CliError> {
     match path.symlink_metadata() {
         Ok(_) if !overwrite => Err(exists(path)),
         Ok(_) => {
@@ -40,6 +50,23 @@ pub(crate) fn target(path: &Path, overwrite: bool) -> Result<Target<'_>, CliErro
             let resolved = path
                 .canonicalize()
                 .map_err(|e| CliError::new("io", format!("{}: {e}", path.display())))?;
+            // Encoding follows the output name. A link named "copy.xlsx"
+            // must never replace (for example) an unrelated "notes.txt".
+            if !path
+                .extension()
+                .unwrap_or_default()
+                .eq_ignore_ascii_case(resolved.extension().unwrap_or_default())
+            {
+                return Err(CliError::new(
+                    "invalid_path",
+                    format!(
+                        "{} and its target {} have different file extensions",
+                        path.display(),
+                        resolved.display(),
+                    ),
+                )
+                .suggest("choose an output name matching its target format"));
+            }
             let meta = resolved.metadata()?;
             if !meta.is_file() || meta.permissions().readonly() {
                 return Err(CliError::new(
@@ -47,15 +74,24 @@ pub(crate) fn target(path: &Path, overwrite: bool) -> Result<Target<'_>, CliErro
                     format!("{}: read-only or not a regular file", path.display()),
                 ));
             }
+            let original = match input {
+                Some(version) => version,
+                None => DiskVersion::read(&resolved)?,
+            };
+            if original.path() != resolved {
+                return Err(changed(path));
+            }
             Ok(Target {
                 requested: path,
-                overwrite,
                 path: resolved,
                 permissions: Some(meta.permissions()),
-                original: None,
+                original: Some(original),
             })
         }
         Err(e) if e.kind() == ErrorKind::NotFound => {
+            if input.is_some() {
+                return Err(changed(path));
+            }
             if !parent(path).is_dir() {
                 return Err(CliError::new(
                     "not_found",
@@ -68,7 +104,6 @@ pub(crate) fn target(path: &Path, overwrite: bool) -> Result<Target<'_>, CliErro
             }
             Ok(Target {
                 requested: path,
-                overwrite,
                 path: parent(path).canonicalize()?.join(
                     path.file_name()
                         .ok_or_else(|| CliError::new("invalid_path", "missing file name"))?,
@@ -129,20 +164,21 @@ impl Target<'_> {
         file.sync_all()?;
         drop(file);
         // Encoding and syncing may take a while. Recheck as late as possible.
-        if let Some(expected) = &self.original
-            && (expected.path() != self.path
-                || DiskVersion::read(path).as_ref().ok() != Some(expected))
-        {
-            return Err(changed(path));
-        }
-        let published = if self.overwrite {
+        let published = if let Some(expected) = &self.original {
+            if expected.path() != self.path
+                || DiskVersion::read(path).as_ref().ok() != Some(expected)
+            {
+                return Err(changed(path));
+            }
             staged.persist(&self.path)
         } else {
-            // A different process can create the destination after the initial check.
+            if parent(path).canonicalize()?.join(name) != self.path {
+                return Err(changed(path));
+            }
             staged.persist_noclobber(&self.path)
         };
         published.map_err(|e| {
-            if !self.overwrite && e.error.kind() == ErrorKind::AlreadyExists {
+            if self.original.is_none() && e.error.kind() == ErrorKind::AlreadyExists {
                 exists(path)
             } else {
                 CliError::new("io", format!("{}: {}", path.display(), e.error))
@@ -226,12 +262,16 @@ pub(crate) fn replace(
     let Some(version) = original else {
         return Err(changed(path));
     };
-    let mut destination = target(path, true)?;
-    if destination.path != version.path() || destination.permissions.is_none() {
-        return Err(changed(path));
+    let target = checked_target(path, true, Some(version))?;
+    if matches!(doc, Doc::Word(_))
+        && path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("txt") || ext.eq_ignore_ascii_case("text"))
+    {
+        let bytes = plain::restore(&std::fs::read(&target.path)?, &doc.text()?)?;
+        return target.publish(|staged| Ok(std::fs::write(staged, bytes)?));
     }
-    destination.original = Some(version);
-    destination.save(doc)
+    target.save(doc)
 }
 
 /// Save a document atomically.
@@ -269,8 +309,7 @@ mod tests {
         let mut initial = vec![b'a'; 100_000];
         std::fs::write(&file, &initial).unwrap();
         let time = file.metadata().unwrap().modified().unwrap();
-        let mut destination = target(&file, true).unwrap();
-        destination.original = Some(DiskVersion::read(&file).unwrap());
+        let destination = target(&file, true).unwrap();
         initial[52_000] = b'b';
         let e = destination
             .publish(|staged| {
@@ -313,8 +352,7 @@ mod tests {
             std::fs::write(path, "original").unwrap();
         }
         symlink(&a, &file).unwrap();
-        let mut destination = target(&file, true).unwrap();
-        destination.original = Some(DiskVersion::read(&file).unwrap());
+        let destination = target(&file, true).unwrap();
         let e = destination
             .publish(|staged| {
                 std::fs::write(staged, "ours")?;
@@ -385,11 +423,31 @@ mod tests {
         let target = check_copy(&source, &alias).unwrap();
         std::fs::remove_file(&alias).unwrap();
         symlink(&source, &alias).unwrap();
-        target
+        let error = target
             .publish(|staged| Ok(std::fs::write(staged, "new")?))
-            .unwrap();
-        assert_eq!(std::fs::read_to_string(copy).unwrap(), "new");
+            .unwrap_err();
+        assert_eq!(error.code, "file_changed");
+        assert_eq!(std::fs::read_to_string(copy).unwrap(), "old");
         assert_eq!(std::fs::read_to_string(source).unwrap(), "original");
+    }
+
+    #[test]
+    fn force_or_export_cannot_overwrite_a_concurrent_creation_or_update() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("report.txt");
+        for expected in ["exists", "file_changed"] {
+            let pending = target(&path, true).unwrap();
+            let error = pending
+                .publish(|staged| {
+                    std::fs::write(staged, b"draft")?;
+                    std::fs::write(&path, expected)?;
+                    Ok(())
+                })
+                .unwrap_err();
+            assert_eq!(error.code, expected);
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), expected);
+            assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+        }
     }
 
     #[test]

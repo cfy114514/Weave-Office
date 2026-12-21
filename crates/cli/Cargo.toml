@@ -9,6 +9,7 @@ publish = false
 serde = "1"
 serde_json = "1"
 weave-workspace = { path = "../workspace" }
+weave-text-format = { path = "../text-format" }
 wordcraft-engine = { path = "../../vendor/wordcraft/crates/engine" }
 wordcraft-doc = { path = "../../vendor/wordcraft/crates/doc" }
 wordcraft-render = { path = "../../vendor/wordcraft/crates/render" }

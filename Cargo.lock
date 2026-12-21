@@ -8037,6 +8037,7 @@ dependencies = [
  "serde",
  "serde_json",
  "tempfile",
+ "weave-text-format",
  "weave-workspace",
  "wordcraft-doc",
  "wordcraft-engine",
@@ -8129,7 +8130,6 @@ dependencies = [
 name = "weave-text-editor"
 version = "0.1.0"
 dependencies = [
- "chardetng",
  "chrono",
  "egui",
  "encoding_rs",
@@ -8137,6 +8137,15 @@ dependencies = [
  "tempfile",
  "unicode-bidi",
  "weave-ribbon",
+ "weave-text-format",
+]
+
+[[package]]
+name = "weave-text-format"
+version = "0.1.0"
+dependencies = [
+ "chardetng",
+ "encoding_rs",
 ]
 
 [[package]]

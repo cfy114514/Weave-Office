@@ -1,0 +1,10 @@
+[package]
+name = "weave-text-format"
+version = "0.1.0"
+edition = "2024"
+description = "Text encoding, byte-order marks and line endings shared by the Weave Office desktop and CLI"
+publish = false
+
+[dependencies]
+encoding_rs = "0.8"
+chardetng = "1"

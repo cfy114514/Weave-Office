@@ -1645,3 +1645,108 @@ fn insertion_positions_sizes_and_properties_are_checked_instead_of_clamped() {
         "",
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn output_links_cannot_disguise_other_formats_even_with_force() {
+    use std::os::unix::fs::symlink;
+    let temp = tempfile::tempdir().unwrap();
+    let d = temp.path();
+    let notes = d.join("notes.txt");
+    std::fs::write(&notes, "重要记录").unwrap();
+    symlink("notes.txt", d.join("alias.xlsx")).unwrap();
+    ok(d, &["create", "input.xlsx"]);
+    for args in [
+        &["create", "alias.xlsx", "--force"][..],
+        &["export", "input.xlsx", "alias.xlsx"],
+        &[
+            "set",
+            "input.xlsx",
+            "/Sheet1/A1",
+            "value=1",
+            "--out",
+            "alias.xlsx",
+        ],
+        &[
+            "set",
+            "input.xlsx",
+            "/Sheet1/A1",
+            "value=1",
+            "--out",
+            "alias.xlsx",
+            "--dry-run",
+        ],
+    ] {
+        assert_eq!(err(d, args, "").1["code"], "invalid_path");
+        assert_eq!(std::fs::read_to_string(&notes).unwrap(), "重要记录");
+        assert!(d.join("alias.xlsx").is_symlink());
+    }
+}
+
+#[test]
+fn in_place_text_edits_keep_bom_endianness_and_line_endings() {
+    use weave_text_format::{Format, LineEnding, TextEncoding, encode};
+    let temp = tempfile::tempdir().unwrap();
+    let d = temp.path();
+    let file = d.join("notes.txt");
+    for (encoding, bom) in [
+        (TextEncoding::Utf8, false),
+        (TextEncoding::Utf8, true),
+        (TextEncoding::Utf16Le, true),
+        (TextEncoding::Utf16Be, true),
+        (TextEncoding::Utf16Le, false),
+        (TextEncoding::Utf16Be, false),
+    ] {
+        let format = Format {
+            encoding,
+            bom,
+            line_ending: LineEnding::Lf,
+        };
+        for ending in ["\n", "\r\n", "\r"] {
+            let before = ["long first line with ascii", "第二行🚀", "last line", ""].join(ending);
+            let after = before.replace("第二行🚀", "编辑完成");
+            std::fs::write(&file, encode(&before, format).unwrap()).unwrap();
+            ok(d, &["set", "notes.txt", "/body/p[2]", "text=编辑完成"]);
+            assert_eq!(
+                std::fs::read(&file).unwrap(),
+                encode(&after, format).unwrap(),
+                "{format:?} {ending:?}"
+            );
+        }
+    }
+    std::fs::write(&file, b"one\rtwo\r\nthree\n").unwrap();
+    ok(d, &["set", "notes.txt", "/body/p[2]", "text=2"]);
+    assert_eq!(std::fs::read(&file).unwrap(), b"one\r2\r\nthree\n");
+}
+
+#[test]
+fn legacy_text_either_round_trips_or_keeps_the_original_bytes() {
+    use weave_text_format::{Format, LineEnding, TextEncoding, encode};
+    let temp = tempfile::tempdir().unwrap();
+    let d = temp.path();
+    let file = d.join("notes.txt");
+    let format = Format {
+        encoding: TextEncoding::from_label("gbk").unwrap(),
+        bom: false,
+        line_ending: LineEnding::Lf,
+    };
+    let text = "简体中文第一行，这是测试文档。\n需要修改\n保持原始编码和换行。\n";
+    std::fs::write(&file, encode(text, format).unwrap()).unwrap();
+    ok(d, &["set", "notes.txt", "/body/p[2]", "text=完成"]);
+    let expected = encode(&text.replace("需要修改", "完成"), format).unwrap();
+    assert_eq!(std::fs::read(&file).unwrap(), expected);
+    let command = ["set", "notes.txt", "/body/p[2]", "text=🚀"];
+    assert_eq!(err(d, &command, "").1["code"], "encoding");
+    let mut copy = command.to_vec();
+    copy.extend(["--out", "other.txt"]);
+    ok(d, &copy);
+    assert_eq!(std::fs::read(&file).unwrap(), expected);
+    assert!(
+        std::fs::read_to_string(d.join("other.txt"))
+            .unwrap()
+            .contains("🚀")
+    );
+    std::fs::write(&file, b"one\ncontains\x1bliteral").unwrap();
+    err(d, &command, "");
+    assert_eq!(std::fs::read(&file).unwrap(), b"one\ncontains\x1bliteral");
+}

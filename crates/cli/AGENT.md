@@ -28,7 +28,12 @@ commands drive the same engines as the editors, so files look exactly as they wi
    Before publishing an in-place edit the CLI checks that the input still resolves
    to the same file and contains the bytes it opened. On `file_changed`, inspect
    the current document before retrying. An explicit engine command that writes
-   its own files runs outside this check.
+   its own files runs outside this check. When publishing a copy, the destination
+   must still match the file checked before encoding. The extension of a symbolic
+   link must match its target. In-place edits to .txt and .text preserve the
+   original encoding, byte-order mark and line endings when the text can be
+   reproduced exactly. With mixed endings, separators are retained by line
+   number. On `encoding`, use `--out copy.txt` to export a separate UTF-8 copy.
 7. Paths are 1-based (`/body/p[1]`, `/slide[1]`, `/page[1]`). **Engine parameters keep each
    engine's own convention**: presentation `index`/`at` parameters are 0-based, PDF `page`
    parameters 1-based, spreadsheet cells A1-style.
