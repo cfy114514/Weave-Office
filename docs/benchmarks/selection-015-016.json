@@ -1,0 +1,281 @@
+{
+  "mode": "selection",
+  "size": 12000,
+  "cpu": 2,
+  "binaries": [
+    "rich015",
+    "rich016"
+  ],
+  "summary": {
+    "copy_ms": {
+      "median_ms": [
+        46.593144499999994,
+        15.657013
+      ],
+      "speedup": 2.9758642021948885
+    },
+    "frames_ms": {
+      "median_ms": [
+        2.3766835,
+        0.055193000000000006
+      ],
+      "speedup": 43.06132118203395
+    },
+    "replace_ms": {
+      "median_ms": [
+        54.885618,
+        13.7125985
+      ],
+      "speedup": 4.002568732687681
+    },
+    "select_and_paint_ms": {
+      "median_ms": [
+        8.067881999999999,
+        0.08936250000000001
+      ],
+      "speedup": 90.28263533361307
+    }
+  },
+  "samples": [
+    [
+      {
+        "copy_ms": 46.218384,
+        "frames_ms": [
+          2.934973,
+          2.869231,
+          10.091237
+        ],
+        "html_bytes": 1370682,
+        "paragraphs": 12000,
+        "replace_ms": 55.939108000000004,
+        "select_and_paint_ms": 7.613369,
+        "text_bytes": 1046681,
+        "visible_highlights": 25
+      },
+      {
+        "copy_ms": 16.6434,
+        "frames_ms": [
+          0.054211,
+          0.052247999999999996,
+          3.197485
+        ],
+        "html_bytes": 1370682,
+        "paragraphs": 12000,
+        "replace_ms": 34.33148,
+        "select_and_paint_ms": 0.075141,
+        "text_bytes": 1046681,
+        "visible_highlights": 25
+      }
+    ],
+    [
+      {
+        "copy_ms": 36.318365,
+        "frames_ms": [
+          1.525715,
+          2.2798279999999997,
+          1.436529
+        ],
+        "html_bytes": 1370682,
+        "paragraphs": 12000,
+        "replace_ms": 36.455161,
+        "select_and_paint_ms": 4.357304999999999,
+        "text_bytes": 1046681,
+        "visible_highlights": 25
+      },
+      {
+        "copy_ms": 43.631502000000005,
+        "frames_ms": [
+          0.054903,
+          0.051717,
+          0.048491
+        ],
+        "html_bytes": 1370682,
+        "paragraphs": 12000,
+        "replace_ms": 9.926008999999999,
+        "select_and_paint_ms": 0.095389,
+        "text_bytes": 1046681,
+        "visible_highlights": 25
+      }
+    ],
+    [
+      {
+        "copy_ms": 112.688081,
+        "frames_ms": [
+          2.897864,
+          2.152298,
+          2.531918
+        ],
+        "html_bytes": 1370682,
+        "paragraphs": 12000,
+        "replace_ms": 85.682655,
+        "select_and_paint_ms": 7.571,
+        "text_bytes": 1046681,
+        "visible_highlights": 25
+      },
+      {
+        "copy_ms": 12.81722,
+        "frames_ms": [
+          0.053309,
+          0.051627,
+          0.048931
+        ],
+        "html_bytes": 1370682,
+        "paragraphs": 12000,
+        "replace_ms": 14.584838,
+        "select_and_paint_ms": 0.06977,
+        "text_bytes": 1046681,
+        "visible_highlights": 25
+      }
+    ],
+    [
+      {
+        "copy_ms": 33.219813,
+        "frames_ms": [
+          1.282641,
+          1.167376,
+          1.189948
+        ],
+        "html_bytes": 1370682,
+        "paragraphs": 12000,
+        "replace_ms": 34.542328999999995,
+        "select_and_paint_ms": 8.532774,
+        "text_bytes": 1046681,
+        "visible_highlights": 25
+      },
+      {
+        "copy_ms": 11.99202,
+        "frames_ms": [
+          0.07035200000000001,
+          0.055464000000000006,
+          0.049182
+        ],
+        "html_bytes": 1370682,
+        "paragraphs": 12000,
+        "replace_ms": 11.513656000000001,
+        "select_and_paint_ms": 0.625451,
+        "text_bytes": 1046681,
+        "visible_highlights": 25
+      }
+    ],
+    [
+      {
+        "copy_ms": 64.77041899999999,
+        "frames_ms": [
+          2.01358,
+          2.221449,
+          2.369206
+        ],
+        "html_bytes": 1370682,
+        "paragraphs": 12000,
+        "replace_ms": 44.908785,
+        "select_and_paint_ms": 8.522395,
+        "text_bytes": 1046681,
+        "visible_highlights": 25
+      },
+      {
+        "copy_ms": 14.670626,
+        "frames_ms": [
+          0.158798,
+          0.260287,
+          0.064571
+        ],
+        "html_bytes": 1370682,
+        "paragraphs": 12000,
+        "replace_ms": 12.840359000000001,
+        "select_and_paint_ms": 0.071995,
+        "text_bytes": 1046681,
+        "visible_highlights": 25
+      }
+    ],
+    [
+      {
+        "copy_ms": 37.989822,
+        "frames_ms": [
+          1.594155,
+          1.0580509999999999,
+          1.45248
+        ],
+        "html_bytes": 1370682,
+        "paragraphs": 12000,
+        "replace_ms": 53.832128,
+        "select_and_paint_ms": 6.228651,
+        "text_bytes": 1046681,
+        "visible_highlights": 25
+      },
+      {
+        "copy_ms": 9.536414,
+        "frames_ms": [
+          0.183093,
+          0.13500299999999998,
+          0.072866
+        ],
+        "html_bytes": 1370682,
+        "paragraphs": 12000,
+        "replace_ms": 8.485066,
+        "select_and_paint_ms": 0.308989,
+        "text_bytes": 1046681,
+        "visible_highlights": 25
+      }
+    ],
+    [
+      {
+        "copy_ms": 46.967904999999995,
+        "frames_ms": [
+          4.893437,
+          3.3445419999999997,
+          2.841873
+        ],
+        "html_bytes": 1370682,
+        "paragraphs": 12000,
+        "replace_ms": 59.591803999999996,
+        "select_and_paint_ms": 10.220475,
+        "text_bytes": 1046681,
+        "visible_highlights": 25
+      },
+      {
+        "copy_ms": 18.305904,
+        "frames_ms": [
+          0.063659,
+          0.054922,
+          0.049823
+        ],
+        "html_bytes": 1370682,
+        "paragraphs": 12000,
+        "replace_ms": 16.682094000000003,
+        "select_and_paint_ms": 0.329787,
+        "text_bytes": 1046681,
+        "visible_highlights": 25
+      }
+    ],
+    [
+      {
+        "copy_ms": 53.2551,
+        "frames_ms": [
+          2.194521,
+          2.825863,
+          7.5437330000000005
+        ],
+        "html_bytes": 1370682,
+        "paragraphs": 12000,
+        "replace_ms": 57.970344,
+        "select_and_paint_ms": 9.886601,
+        "text_bytes": 1046681,
+        "visible_highlights": 25
+      },
+      {
+        "copy_ms": 39.557071,
+        "frames_ms": [
+          0.095739,
+          0.067857,
+          0.050324999999999995
+        ],
+        "html_bytes": 1370682,
+        "paragraphs": 12000,
+        "replace_ms": 75.9275,
+        "select_and_paint_ms": 0.08333600000000001,
+        "text_bytes": 1046681,
+        "visible_highlights": 25
+      }
+    ]
+  ]
+}

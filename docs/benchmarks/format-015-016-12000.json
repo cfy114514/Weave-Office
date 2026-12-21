@@ -1,0 +1,155 @@
+{
+  "mode": "format",
+  "size": 12000,
+  "cpu": 2,
+  "binaries": [
+    "format015",
+    "format016"
+  ],
+  "summary": {
+    "clear_ms": {
+      "median_ms": [
+        3637.359827,
+        18.9579235
+      ],
+      "speedup": 191.864885782454
+    },
+    "set_ms": {
+      "median_ms": [
+        407.7642435,
+        31.971955
+      ],
+      "speedup": 12.75381012828274
+    }
+  },
+  "samples": [
+    [
+      {
+        "clear_ms": 3896.426364,
+        "html_bytes": 578689,
+        "links": 12000,
+        "set_ms": 765.669992,
+        "text_bytes": 289788
+      },
+      {
+        "clear_ms": 20.623212,
+        "html_bytes": 578689,
+        "links": 12000,
+        "set_ms": 22.546973,
+        "text_bytes": 289788
+      }
+    ],
+    [
+      {
+        "clear_ms": 2719.1396,
+        "html_bytes": 578689,
+        "links": 12000,
+        "set_ms": 375.393977,
+        "text_bytes": 289788
+      },
+      {
+        "clear_ms": 20.252138,
+        "html_bytes": 578689,
+        "links": 12000,
+        "set_ms": 33.387172,
+        "text_bytes": 289788
+      }
+    ],
+    [
+      {
+        "clear_ms": 3495.8814500000003,
+        "html_bytes": 578689,
+        "links": 12000,
+        "set_ms": 362.423154,
+        "text_bytes": 289788
+      },
+      {
+        "clear_ms": 16.622476,
+        "html_bytes": 578689,
+        "links": 12000,
+        "set_ms": 67.17983600000001,
+        "text_bytes": 289788
+      }
+    ],
+    [
+      {
+        "clear_ms": 4092.9342110000002,
+        "html_bytes": 578689,
+        "links": 12000,
+        "set_ms": 368.39640099999997,
+        "text_bytes": 289788
+      },
+      {
+        "clear_ms": 11.731464,
+        "html_bytes": 578689,
+        "links": 12000,
+        "set_ms": 24.354666,
+        "text_bytes": 289788
+      }
+    ],
+    [
+      {
+        "clear_ms": 2818.140137,
+        "html_bytes": 578689,
+        "links": 12000,
+        "set_ms": 1148.401056,
+        "text_bytes": 289788
+      },
+      {
+        "clear_ms": 18.208591,
+        "html_bytes": 578689,
+        "links": 12000,
+        "set_ms": 22.006973,
+        "text_bytes": 289788
+      }
+    ],
+    [
+      {
+        "clear_ms": 4057.782919,
+        "html_bytes": 578689,
+        "links": 12000,
+        "set_ms": 440.13451,
+        "text_bytes": 289788
+      },
+      {
+        "clear_ms": 15.120645,
+        "html_bytes": 578689,
+        "links": 12000,
+        "set_ms": 30.556738,
+        "text_bytes": 289788
+      }
+    ],
+    [
+      {
+        "clear_ms": 3086.092028,
+        "html_bytes": 578689,
+        "links": 12000,
+        "set_ms": 370.299494,
+        "text_bytes": 289788
+      },
+      {
+        "clear_ms": 19.87877,
+        "html_bytes": 578689,
+        "links": 12000,
+        "set_ms": 39.636604999999996,
+        "text_bytes": 289788
+      }
+    ],
+    [
+      {
+        "clear_ms": 3778.838204,
+        "html_bytes": 578689,
+        "links": 12000,
+        "set_ms": 528.763599,
+        "text_bytes": 289788
+      },
+      {
+        "clear_ms": 19.707256,
+        "html_bytes": 578689,
+        "links": 12000,
+        "set_ms": 35.365778,
+        "text_bytes": 289788
+      }
+    ]
+  ]
+}
