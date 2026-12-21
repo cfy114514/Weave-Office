@@ -7,6 +7,7 @@ network, extra Python packages or running desktop session are needed.
 
 import argparse
 import json
+import math
 import os
 from pathlib import Path
 import statistics
@@ -80,6 +81,37 @@ def read_workloads(binary, root):
     yield "docx_10000_gets", "large.docx", queries, verify
 
 
+def summarize(name, timings, repeats):
+    if len(timings) not in (1, 2) or any(len(series) != repeats for series in timings):
+        raise ValueError(f"{name} needs {repeats} samples per executable")
+    for series in timings:
+        if any(type(t) not in (int, float) or not math.isfinite(t) or t <= 0 for t in series):
+            raise ValueError(f"{name} contains an invalid time")
+    medians = [statistics.median(t) for t in timings]
+    result = dict(workload=name, samples_ms=timings, median_ms=medians)
+    if len(medians) == 2:
+        result["speedup"] = medians[0] / medians[1]
+    return result
+
+
+def verify(path, repeats, extended, save):
+    expected = ["xlsx_12_updates", "docx_128_gets"]
+    if save:
+        expected = [f"save_text_{kib}_kib" for kib in (64, 1024, 8192)]
+    elif extended:
+        expected += ["xlsx_780000_tsv", "docx_10000_gets"]
+    results = [json.loads(row) for row in path.read_bytes().splitlines()]
+    if [row["workload"] for row in results] != expected:
+        raise ValueError(f"expected the following workloads in order: {expected}")
+    if len({len(row["samples_ms"]) for row in results}) != 1:
+        raise ValueError("inconsistent number of executables")
+    for row in results:
+        name = row["workload"]
+        if summarize(name, row["samples_ms"], repeats) != row:
+            raise ValueError(f"{name} summary differs from the raw samples")
+    print(f"Verified {len(results)} CLI workloads, {repeats} samples per executable")
+
+
 def compare(name, binaries, repeats, sample):
     # One warm-up per executable, then alternate who goes first.
     timings = [[] for _ in binaries]
@@ -91,11 +123,7 @@ def compare(name, binaries, repeats, sample):
             elapsed = sample(binaries[i])
             if trial:
                 timings[i].append(elapsed)
-    medians = [statistics.median(t) for t in timings]
-    result = dict(workload=name, samples_ms=timings, median_ms=medians)
-    if len(medians) == 2:
-        result["speedup"] = medians[0] / medians[1]
-    print(json.dumps(result), flush=True)
+    print(json.dumps(summarize(name, timings, repeats)), flush=True)
 
 
 def measure_save(binaries, root, repeats):
@@ -145,8 +173,9 @@ def measure(binaries, repeats, extended=False, save=False):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("binary", type=Path, help="first (baseline) executable")
+    parser.add_argument("binary", nargs="?", type=Path, help="first (baseline) executable")
     parser.add_argument("candidate", nargs="?", type=Path)
+    parser.add_argument("--verify", type=Path, help="recalculate a JSONL report without running an executable")
     parser.add_argument("--repeats", type=int, default=7)
     workloads_group = parser.add_mutually_exclusive_group()
     workloads_group.add_argument("--extended", action="store_true", help="also check rectangular TSV and 10,000 paragraph lookups")
@@ -154,4 +183,14 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.repeats < 1:
         parser.error("--repeats must be positive")
-    measure([p.resolve(strict=True) for p in [args.binary, args.candidate] if p], args.repeats, args.extended, args.save)
+    if args.verify:
+        if args.binary or args.candidate:
+            parser.error("--verify takes a report without executables")
+        try:
+            verify(args.verify, args.repeats, args.extended, args.save)
+        except (KeyError, OSError, TypeError, ValueError, OverflowError) as exc:
+            parser.error(f"{args.verify}: {exc}")
+    elif not args.binary:
+        parser.error("supply an executable or use --verify")
+    else:
+        measure([p.resolve(strict=True) for p in [args.binary, args.candidate] if p], args.repeats, args.extended, args.save)
