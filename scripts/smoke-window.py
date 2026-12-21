@@ -38,6 +38,10 @@ def profile(root: Path, *, no_home: bool = False):
 def launch(binary: Path, env, current: Path, expected):
     subprocess.run([binary, "--smoke-startup"], env=env, check=True, timeout=90)
     settings = json.loads(current.read_bytes())
+    # The seeded profiles omit this key. A clean exit must write it back,
+    # even on macOS where the previous and current paths are identical.
+    if settings.get("recent") != []:
+        raise ValueError(f"Expected a saved profile with an empty recent list in {current}")
     for key, value in expected.items():
         if settings.get(key) != value:
             raise ValueError(f"{key} in {current} was {settings.get(key)!r}, expected {value!r}")
