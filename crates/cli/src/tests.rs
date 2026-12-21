@@ -1832,6 +1832,23 @@ fn output_links_cannot_disguise_other_formats_even_with_force() {
 }
 
 #[test]
+fn mixed_line_endings_in_unchanged_tail_follow_inserted_and_removed_rows() {
+    let temp = tempfile::tempdir().unwrap();
+    let d = temp.path();
+    let file = d.join("notes.txt");
+    let before = b"A\r\nB\nC\rD\r\n";
+    std::fs::write(&file, before).unwrap();
+    ok(d, &["remove", "notes.txt", "/body/p[2]"]);
+    assert_eq!(std::fs::read(&file).unwrap(), b"A\r\nC\rD\r\n");
+    std::fs::write(&file, before).unwrap();
+    ok(d, &["set", "notes.txt", "/body/p[2]", "text=first\nsecond"]);
+    assert_eq!(
+        std::fs::read(&file).unwrap(),
+        b"A\r\nfirst\nsecond\nC\rD\r\n"
+    );
+}
+
+#[test]
 fn in_place_text_edits_keep_bom_endianness_and_line_endings() {
     use weave_text_format::{Format, LineEnding, TextEncoding, encode};
     let temp = tempfile::tempdir().unwrap();

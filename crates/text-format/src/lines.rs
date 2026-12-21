@@ -59,27 +59,69 @@ pub(super) fn inspect(text: &str) -> (LineEnding, Option<MixedLines>) {
 }
 
 impl MixedLines {
-    /// Once lines are removed and saved, later appends should follow the
-    /// last remaining separator. Return the new uniform style if applicable.
-    pub fn saved(&mut self, text: &str, fallback: LineEnding) -> Option<LineEnding> {
-        let count = text.matches('\n').count();
-        if count >= self.0.len() {
-            return None;
+    /// Match the unchanged lines on both sides of an edit. After inserting
+    /// or removing lines, old separators belong to the unchanged tail, not
+    /// to the rows that happen to be at their former indices. Work only at
+    /// serialization time, and share the map for simple text replacements.
+    /// `before` may be raw or normalized. `after` must use LF.
+    pub fn aligned(&self, before: &str, after: &str) -> Self {
+        let count = after.matches('\n').count();
+        let old = self.0.as_slice();
+        if count == old.len() {
+            return self.clone();
         }
-        let breaks = Arc::make_mut(&mut self.0);
-        breaks.truncate(count);
-        let style = breaks.first().copied().unwrap_or(fallback);
-        breaks.iter().all(|b| *b == style).then_some(style)
+        let normalized;
+        let before = if before.contains('\r') {
+            normalized = before.replace("\r\n", "\n").replace('\r', "\n");
+            normalized.as_str()
+        } else {
+            before
+        };
+        // The final unterminated fragment has no separator to carry over.
+        fn lines(s: &str) -> impl DoubleEndedIterator<Item = &str> {
+            s[..s.rfind('\n').map_or(0, |i| i + 1)].split_inclusive('\n')
+        }
+        let prefix = lines(before)
+            .zip(lines(after))
+            .take_while(|(a, b)| a == b)
+            .count();
+        // In a run of identical lines, keep the prefix and don't reuse
+        // one separator for both ends.
+        let suffix = lines(before)
+            .rev()
+            .zip(lines(after).rev())
+            .take(count.min(old.len()).saturating_sub(prefix))
+            .take_while(|(a, b)| a == b)
+            .count();
+        let keep = count.min(old.len()) - suffix;
+        let mut breaks = Vec::with_capacity(count);
+        breaks.extend_from_slice(&old[..keep]);
+        // Newly inserted lines inherit the previous separator. At the
+        // start of a file, use the first one in the original document.
+        let fill = breaks
+            .last()
+            .or_else(|| old.first())
+            .copied()
+            .unwrap_or(LineEnding::Lf);
+        breaks.resize(count - suffix, fill);
+        breaks.extend_from_slice(&old[old.len() - suffix..]);
+        Self(Arc::new(breaks))
+    }
+
+    /// A shortened file may no longer need a per-line map.
+    pub fn uniform(&self, fallback: LineEnding) -> Option<LineEnding> {
+        let style = self.0.first().copied().unwrap_or(fallback);
+        self.0.iter().all(|b| *b == style).then_some(style)
     }
 }
 
 /// Reconstruct the line separators of an edited copy of a raw source.
-/// Additional lines use the last separator in the source.
 pub fn restore_line_endings<'a>(raw: &str, edited: &'a str) -> Cow<'a, str> {
     if !raw.contains('\r') {
         return Cow::Borrowed(edited);
     }
     let (ending, mixed) = inspect(raw);
+    let mixed = mixed.map(|lines| lines.aligned(raw, edited));
     render(edited, ending, mixed.as_ref())
 }
 
@@ -121,6 +163,24 @@ mod tests {
     use crate::{decode, decode_source, encode_with_lines};
 
     #[test]
+    fn mixed_separators_move_with_unchanged_lines_after_an_edit() {
+        let raw = "甲\r\nB\nC\rD\r\nlast";
+        for (edited, expected) in [
+            ("甲\nC\nD\nlast", "甲\r\nC\rD\r\nlast"),
+            ("B\nC\nD\nlast", "B\nC\rD\r\nlast"),
+            ("新\n甲\nB\nC\nD\nlast", "新\r\n甲\r\nB\nC\rD\r\nlast"),
+            ("甲\nB\n新\nC\nD\nlast", "甲\r\nB\n新\nC\rD\r\nlast"),
+            ("甲\nB1\nB2\nC\nD\nlast", "甲\r\nB1\nB2\nC\rD\r\nlast"),
+            ("甲\nB\nC\nD\nlast\n", "甲\r\nB\nC\rD\r\nlast\r\n"),
+            ("甲\n", "甲\r\n"),
+            ("", ""),
+        ] {
+            assert_eq!(restore_line_endings(raw, edited), expected, "{edited:?}");
+        }
+        assert_eq!(restore_line_endings("a\ra\na\r\n", "a\na\n"), "a\ra\n");
+    }
+
+    #[test]
     fn every_short_combination_round_trips_including_an_emptied_line() {
         for a in ["\r", "\n", "\r\n"] {
             for b in ["\r", "\n", "\r\n"] {
@@ -137,6 +197,19 @@ mod tests {
                     let encoded = encode_with_lines(edited, format, map.as_ref()).unwrap();
                     assert_eq!(decode(&encoded).unwrap().0, edited, "{raw:?}");
                     assert_eq!(restore_line_endings(&raw, edited).as_bytes(), encoded);
+                    for (edited, expected) in [
+                        ("一\n三\n", format!("一{a}三{c}")),
+                        ("two\n三\n", format!("two{b}三{c}")),
+                        ("一\ntwo\n", format!("一{a}two{b}")),
+                        ("first\n一\ntwo\n三\n", format!("first{a}一{a}two{b}三{c}")),
+                        ("一\nnew\ntwo\n三\n", format!("一{a}new{a}two{b}三{c}")),
+                        ("一\ntwo\n三\nend\n", format!("一{a}two{b}三{c}end{c}")),
+                    ] {
+                        let lines = map.as_ref().map(|m| m.aligned(&text, edited));
+                        let bytes = encode_with_lines(edited, format, lines.as_ref()).unwrap();
+                        assert_eq!(bytes, expected.as_bytes(), "{raw:?} -> {edited:?}");
+                        assert_eq!(restore_line_endings(&raw, edited), expected);
+                    }
                 }
             }
         }

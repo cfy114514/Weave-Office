@@ -26,6 +26,7 @@ use edit::{Edit, Selection};
 use egui::text::{CCursor, CCursorRange};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 pub use file::Format;
 pub use syntax::Language;
@@ -68,7 +69,9 @@ struct Find {
 
 #[derive(Default)]
 struct Saved {
-    text: String,
+    /// Mixed-line recovery keeps a read-only reference for alignment on
+    /// the worker, without a second full-document copy on the UI thread.
+    text: Arc<String>,
     format: Format,
     /// Legacy encoding can map several byte sequences to one character.
     verbatim: Option<Vec<u8>>,
@@ -179,7 +182,7 @@ impl TextApp {
         }
         app.indent = edit::detect_indent(&text);
         app.saved = Saved {
-            text: text.clone(),
+            text: Arc::new(text.clone()),
             format,
             verbatim: matches!(format.encoding, file::TextEncoding::Legacy(_))
                 .then(|| bytes.to_vec()),
@@ -281,10 +284,19 @@ impl TextApp {
 
     /// The bytes [`Self::save`] would write.
     pub fn bytes(&self) -> Result<Vec<u8>, String> {
+        self.bytes_with_lines(self.output_lines().as_ref())
+    }
+
+    fn bytes_with_lines(&self, lines: Option<&file::MixedLines>) -> Result<Vec<u8>, String> {
         if let Some(bytes) = self.original_bytes() {
             return Ok(bytes.to_vec());
         }
-        file::encode_with_lines(&self.text, self.format, self.mixed_lines())
+        file::encode_with_lines(&self.text, self.format, lines)
+    }
+
+    fn output_lines(&self) -> Option<file::MixedLines> {
+        self.mixed_lines()
+            .map(|lines| lines.aligned(&self.saved.text, &self.text))
     }
 
     fn mixed_lines(&self) -> Option<&file::MixedLines> {
@@ -315,8 +327,13 @@ impl TextApp {
         }
         let text = self.text.clone();
         let format = self.format;
-        let mixed = self.mixed_lines().cloned();
-        Box::new(move || file::encode_draft(text, format, mixed.as_ref()))
+        let source = self
+            .mixed_lines()
+            .map(|lines| (lines.clone(), self.saved.text.clone()));
+        Box::new(move || {
+            let mixed = source.map(|(lines, before)| lines.aligned(&before, &text));
+            file::encode_draft(text, format, mixed.as_ref())
+        })
     }
 
     pub fn save(&mut self, path: &Path) -> Result<(), String> {
@@ -330,19 +347,24 @@ impl TextApp {
         path: &Path,
         write: impl FnOnce(&Path, &[u8]) -> Result<(), String>,
     ) -> Result<(), String> {
-        let bytes = self.bytes()?;
+        let lines = self.output_lines();
+        let bytes = self.bytes_with_lines(lines.as_ref())?;
         write(path, &bytes)?;
         if self.contents_changed() {
-            if self.saved.normalize_lines {
-                self.saved.mixed = None;
-                self.saved.normalize_lines = false;
-            } else if let Some(mixed) = self.saved.mixed.as_mut()
-                && let Some(style) = mixed.saved(&self.text, self.format.line_ending)
+            self.saved.normalize_lines = false;
+            self.saved.mixed = lines;
+            if let Some(mixed) = &self.saved.mixed
+                && let Some(style) = mixed.uniform(self.format.line_ending)
             {
                 self.format.line_ending = style;
                 self.saved.mixed = None;
             }
-            self.saved.text.clone_from(&self.text);
+            if let Some(saved) = Arc::get_mut(&mut self.saved.text) {
+                saved.clone_from(&self.text);
+            } else {
+                // A pending snapshot still owns the previous revision.
+                self.saved.text = Arc::new(self.text.clone());
+            }
             self.saved.format = self.format;
             self.saved.verbatim = None;
             self.saved.text_changed = false;
@@ -460,7 +482,7 @@ impl TextApp {
         self.sidebar.text_changed();
         self.generation = self.generation.wrapping_add(1);
         // This also detects editing back to the saved contents without using Undo.
-        self.saved.text_changed = self.text != self.saved.text;
+        self.saved.text_changed = self.text != *self.saved.text;
     }
 
     fn undo(&mut self, redo: bool) -> bool {
@@ -1176,6 +1198,43 @@ mod tests {
                 app.text()
             );
         }
+    }
+
+    #[test]
+    fn inserting_and_removing_rows_keeps_the_suffix_in_saves_and_late_snapshots() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        let mut app =
+            TextApp::from_bytes(Kind::PlainText, "a.txt", b"A\r\nB\nC\rD\r\nend").unwrap();
+        app.apply(Edit {
+            range: 2..4,
+            text: String::new(),
+            selection: Selection::caret(2),
+        });
+        let expected = b"A\r\nC\rD\r\nend";
+        let draft = app.recovery_snapshot();
+        assert!(app.save_with(&file, |_, _| Err("busy".into())).is_err());
+        assert!(app.dirty());
+        assert_eq!(app.bytes().unwrap(), expected);
+        app.save(&file).unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), expected);
+        assert_eq!(app.bytes().unwrap(), expected);
+        app.apply(Edit {
+            range: 2..2,
+            text: "new\n".into(),
+            selection: Selection::caret(6),
+        });
+        let second = app.recovery_snapshot();
+        app.save(&file).unwrap();
+        assert_eq!(draft().unwrap(), expected);
+        let updated = b"A\r\nnew\r\nC\rD\r\nend";
+        assert_eq!(second().unwrap(), updated);
+        assert_eq!(std::fs::read(&file).unwrap(), updated);
+        assert_eq!(app.bytes().unwrap(), updated);
+        assert_eq!(
+            TextApp::open(Kind::PlainText, &file).unwrap().text(),
+            app.text()
+        );
     }
 
     #[test]

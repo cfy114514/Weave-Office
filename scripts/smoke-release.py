@@ -98,6 +98,11 @@ def check(binary, folder):
     if note.read_bytes() != b"\xff\xfe" + "已编辑\n保留\n".encode("utf-16-le"):
         raise ValueError("The edit changed the encoding, line endings or trailing newline")
 
+    note.write_bytes(b"\xfe\xff" + "甲\r\nB\nC\rD\r\n".encode("utf-16-be"))
+    run("remove", note.name, "/body/p[2]")
+    if note.read_bytes() != b"\xfe\xff" + "甲\r\nC\rD\r\n".encode("utf-16-be"):
+        raise ValueError("Deleting a line changed the suffix or the UTF-16 byte order")
+
     if os.name == "posix":
         other = folder / "draft-\ufffd.txt"
         other.write_bytes(b"unrelated")
