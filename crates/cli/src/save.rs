@@ -315,14 +315,15 @@ pub(crate) fn replace(
         return Err(changed(path));
     };
     let target = checked_target(path, true, Some(version))?;
-    if matches!(doc, Doc::Word(_))
+    if let Doc::Word(session) = doc
         && path
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("txt") || ext.eq_ignore_ascii_case("text"))
     {
+        let text = crate::engines::word_text(session)?;
         let bytes = plain::restore(
             &std::fs::read(&target.path).map_err(|e| file_error(path, e))?,
-            &doc.text()?,
+            text,
         )?;
         return target.publish(|staged| Ok(std::fs::write(staged, bytes)?));
     }

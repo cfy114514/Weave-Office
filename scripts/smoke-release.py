@@ -93,6 +93,15 @@ def check(binary, folder):
         raise ValueError(f"Unexpected sparse sheet result: {data}")
 
     note = folder / "用户笔记.txt"
+    note.write_bytes("开头\r\n保留🐦\r\n".encode("utf-8"))
+    run("set", note.name, "/body/p[1]", "text=已编辑")
+    saved = "已编辑\r\n保留🐦\r\n".encode("utf-8")
+    if note.read_bytes() != saved:
+        raise ValueError("The UTF-8 edit changed the line endings or the unselected text")
+    marker = run("set", note.name, "/body/p[1]", "text=\ufeffABC", expect=1)
+    if marker["code"] != "encoding" or note.read_bytes() != saved:
+        raise ValueError("Saving a character that would become a BOM changed the original file")
+
     note.write_bytes(b"\xff\xfe" + "开头\n保留\n".encode("utf-16-le"))
     run("set", note.name, "/body/p[1]", "text=已编辑")
     if note.read_bytes() != b"\xff\xfe" + "已编辑\n保留\n".encode("utf-16-le"):

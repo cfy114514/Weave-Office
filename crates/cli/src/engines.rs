@@ -197,6 +197,13 @@ fn engine(e: impl std::fmt::Display) -> CliError {
     CliError::new("engine", e.to_string())
 }
 
+/// Retain Word's UTF-8 / CRLF buffer until the caller knows which line
+/// endings it needs. The exporter also supplies list labels and table text.
+pub(crate) fn word_text(s: &wordcraft_engine::Session) -> Result<String, CliError> {
+    let bytes = wordcraft_engine::io::save_bytes("out.txt", &s.doc).map_err(engine)?;
+    String::from_utf8(bytes).map_err(engine)
+}
+
 /// Text from the command line goes in as given: AutoCorrect off for this session, so Enter
 /// after "a" leaves "a" (not "A") and "(c)" stays "(c)". Only this headless session's
 /// options change; the app's saved preferences are untouched.
@@ -503,10 +510,7 @@ impl Doc {
     /// text (presentations) or page text (PDF).
     pub fn text(&mut self) -> Result<String, CliError> {
         match self {
-            Doc::Word(s) => {
-                let bytes = wordcraft_engine::io::save_bytes("out.txt", &s.doc).map_err(engine)?;
-                Ok(String::from_utf8_lossy(&bytes).replace("\r\n", "\n"))
-            }
+            Doc::Word(s) => Ok(word_text(s)?.replace("\r\n", "\n")),
             Doc::Sheet(_) | Doc::Slides(_) => crate::view::text(self),
             Doc::Pdf { automation, id } => {
                 let v = pdf_value(
