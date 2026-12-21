@@ -173,8 +173,19 @@ impl<'a> Target<'a> {
         drop(file);
         // Encoding and syncing may take a while. Recheck as late as possible.
         let published = if let Some(expected) = &self.original {
+            let checked = DiskVersion::before_replace(path).map_err(|error| {
+                if error.kind() == ErrorKind::WouldBlock {
+                    CliError::new(
+                        "file_busy",
+                        format!("{} is locked by another writer", path.display()),
+                    )
+                    .suggest("wait for the writer to finish, or write a separate copy with --out")
+                } else {
+                    changed(path)
+                }
+            })?;
             if expected.path() != self.path
-                || DiskVersion::read(path).as_ref().ok() != Some(expected)
+                || checked.version() != expected
                 || self.copy_of.is_some_and(|input| {
                     input
                         .canonicalize()
@@ -186,7 +197,7 @@ impl<'a> Target<'a> {
             {
                 return Err(changed(path));
             }
-            staged.persist(&self.path)
+            checked.publish(|| staged.persist(&self.path))
         } else {
             if parent(path).canonicalize()?.join(name) != self.path {
                 return Err(changed(path));
@@ -317,6 +328,24 @@ pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_second_publisher_returns_busy_and_discards_its_staging_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("busy.txt");
+        std::fs::write(&file, b"old").unwrap();
+        let destination = target(&file, true).unwrap();
+        let other = DiskVersion::before_replace(&file).unwrap();
+        let error = destination
+            .publish(|staged| Ok(std::fs::write(staged, b"new")?))
+            .unwrap_err();
+        assert_eq!(error.code, "file_busy");
+        drop(other);
+        assert_eq!(std::fs::read(&file).unwrap(), b"old");
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+        write_bytes_atomic(&file, b"new").unwrap();
+        assert_eq!(std::fs::read(&file).unwrap(), b"new");
+    }
 
     #[test]
     fn staging_does_not_overwrite_an_external_edit_even_with_matching_length_and_time() {

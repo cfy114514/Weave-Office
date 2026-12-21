@@ -103,6 +103,26 @@ def check(binary, folder):
     if note.read_bytes() != b"\xfe\xff" + "甲\r\nC\rD\r\n".encode("utf-16-be"):
         raise ValueError("Deleting a line changed the suffix or the UTF-16 byte order")
 
+    # A second application may be publishing the file. POSIX locks are
+    # advisory. Windows can reject the read itself before the staged save.
+    busy = folder / "busy.txt"
+    busy.write_bytes(b"old")
+    with busy.open("r+b") as writer:
+        if os.name == "nt":
+            import msvcrt
+            msvcrt.locking(writer.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        error = run("set", busy.name, "/body/p[1]", "text=new", expect=1)
+        if os.name == "posix" and error["code"] != "file_busy":
+            raise ValueError(f"Unexpected writer conflict: {error}")
+    if busy.read_bytes() != b"old" or list(folder.glob(".weave-*")):
+        raise ValueError("Saving over a busy file changed it or leaked staging files")
+    run("set", busy.name, "/body/p[1]", "text=new")
+    if busy.read_bytes() != b"new":
+        raise ValueError("Saving did not recover after releasing the file lock")
+
     if os.name == "posix":
         other = folder / "draft-\ufffd.txt"
         other.write_bytes(b"unrelated")
@@ -129,7 +149,7 @@ def check(binary, folder):
     run("export", "Example.pdf", book.name, expect=1)
     if book.read_bytes() != before:
         raise ValueError("Failed export changed an existing workbook")
-    print("Passed XLSX, DOCX, UTF-16, PPTX, PDF, JSON pipe and rollback checks.")
+    print("Passed XLSX, DOCX, UTF-16, PPTX, PDF, JSON pipe, writer lock and rollback checks.")
 
 
 if __name__ == "__main__":

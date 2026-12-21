@@ -88,16 +88,24 @@ impl Target {
         {
             return Ok(Err(DiskChange::Redirected));
         }
-        let current = current_version(path)?;
-        if current.as_ref().is_some_and(|v| v.path() != path) {
+        let checked = match DiskVersion::before_replace(&self.requested) {
+            Ok(target) => Some(target),
+            Err(e) if e.kind() == ErrorKind::NotFound => None,
+            Err(e) if e.kind() == ErrorKind::WouldBlock => {
+                return Err(tr("文件正由其他程序写入，请稍后重试或另存为副本。").into());
+            }
+            Err(e) => return Err(error(e)),
+        };
+        let current = checked.as_ref().map(|target| target.version());
+        if current.is_some_and(|v| v.path() != path) {
             return Ok(Err(DiskChange::Redirected));
         }
-        if current != self.version {
-            return Ok(Err(
-                current.map_or(DiskChange::Missing, DiskChange::Modified)
-            ));
+        if current != self.version.as_ref() {
+            return Ok(Err(current
+                .cloned()
+                .map_or(DiskChange::Missing, DiskChange::Modified)));
         }
-        if current.is_some() {
+        if let Some(checked) = checked {
             let meta = path.symlink_metadata().map_err(error)?;
             if !meta.is_file() || meta.permissions().readonly() {
                 return Err(changed());
@@ -106,7 +114,9 @@ impl Target {
                 .as_file()
                 .set_permissions(meta.permissions())
                 .map_err(error)?;
-            staged.persist(path).map_err(|e| error(e.error))?;
+            checked
+                .publish(|| staged.persist(path))
+                .map_err(|e| error(e.error))?;
         } else if let Err(e) = staged.persist_noclobber(path) {
             if e.error.kind() == ErrorKind::AlreadyExists {
                 let current = current_version(path)?;

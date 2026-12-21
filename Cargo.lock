@@ -8152,7 +8152,10 @@ dependencies = [
 name = "weave-workspace"
 version = "0.1.0"
 dependencies = [
+ "libc",
+ "same-file",
  "sha2 0.11.1",
+ "tempfile",
 ]
 
 [[package]]

@@ -119,6 +119,27 @@ fn all_editors_reject_a_late_overwrite_keep_their_save_point_and_accept_a_retry(
 }
 
 #[test]
+fn a_writer_during_encoding_keeps_the_tab_dirty_until_a_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("busy.txt");
+    fs::write(&path, b"old").unwrap();
+    let mut host = Host::default();
+    let id = host.open(&path).unwrap();
+    edit(&mut host, id);
+    let result = host.save_using(id, &path, None, |editor, dest, publish| {
+        let _other_writer = DiskVersion::before_replace(dest).unwrap();
+        editor.save_with(dest, publish)
+    });
+    assert!(result.is_err());
+    assert!(host.dirty(id));
+    assert_eq!(fs::read(&path).unwrap(), b"old");
+    assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+    host.save_as(id, &path).unwrap();
+    assert!(!host.dirty(id));
+    assert_eq!(fs::read(&path).unwrap(), b"localold");
+}
+
+#[test]
 fn text_versions_describe_the_source_bytes_before_decoding() {
     let dir = tempfile::tempdir().unwrap();
     let bytes = b"\xef\xbb\xbfline one\r\nline two\n";

@@ -118,6 +118,9 @@ pub fn tr(text: &str) -> &str {
         "磁盘上的文件已更改，请另存为副本。" => {
             "The file changed on disk. Save a copy to keep your edits."
         }
+        "文件正由其他程序写入，请稍后重试或另存为副本。" => {
+            "Another program is writing to this file. Try again later or save a copy."
+        }
         "未能确认保存结果，请重试。" => {
             "Could not confirm the save. Please try again."
         }
