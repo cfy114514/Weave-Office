@@ -18,6 +18,26 @@ pub struct DiskVersion {
     digest: [u8; 32],
 }
 
+/// Preserve the distinction between an inconsistent snapshot and a device
+/// or permission error without making callers parse an OS error message.
+#[derive(Debug)]
+struct ChangedWhileReading;
+
+impl std::fmt::Display for ChangedWhileReading {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("file changed while reading")
+    }
+}
+
+impl std::error::Error for ChangedWhileReading {}
+
+fn after_open<T>(result: io::Result<T>) -> io::Result<T> {
+    result.map_err(|error| match error.kind() {
+        io::ErrorKind::NotFound => io::Error::other(ChangedWhileReading),
+        _ => error,
+    })
+}
+
 /// A cheap identity check for a regular file. For a pending recovery prompt
 /// we must detect a substituted file without reading all the drafts up front.
 /// Use DiskVersion when an exact content comparison is required.
@@ -106,6 +126,13 @@ impl CheckedTarget {
 }
 
 impl DiskVersion {
+    /// The file was opened, but the path or content changed during the read.
+    pub fn is_read_conflict(error: &io::Error) -> bool {
+        error
+            .get_ref()
+            .is_some_and(|cause| cause.is::<ChangedWhileReading>())
+    }
+
     /// Follow existing links, but retain the resolved name as part of the
     /// comparison. Retargeting a link is significant even for identical bytes.
     pub fn read(path: &Path) -> io::Result<Self> {
@@ -165,17 +192,17 @@ impl DiskVersion {
             };
             size += n as u64;
             if size > before.size {
-                return Err(io::Error::other("file grew while reading"));
+                return Err(io::Error::other(ChangedWhileReading));
             }
             hasher.update(&buf[..n]);
         }
         // A sync client can replace the name with an equal-length file and
         // restore its mtime. Our checksum would describe the old open handle.
         if size != before.size
-            || requested.canonicalize()? != path
-            || FileStamp::read(&path)? != before
+            || after_open(requested.canonicalize())? != path
+            || after_open(FileStamp::read(&path))? != before
         {
-            return Err(io::Error::other("file changed while reading"));
+            return Err(io::Error::other(ChangedWhileReading));
         }
         Ok(CheckedTarget {
             version: Self {
@@ -221,8 +248,26 @@ mod tests {
         fs::rename(&path, dir.path().join("archived.txt")).unwrap();
         drop(other.persist(&path).unwrap());
         assert_eq!(path.metadata().unwrap().modified().unwrap(), original_time);
-        assert!(DiskVersion::read_opened(&path, path.clone(), opened).is_err());
+        let error = DiskVersion::read_opened(&path, path.clone(), opened).unwrap_err();
+        assert!(DiskVersion::is_read_conflict(&error));
         assert_eq!(fs::read(&path).unwrap(), b"other");
+    }
+
+    #[test]
+    fn removal_after_open_is_a_conflict_but_an_initially_missing_file_is_not() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file.txt");
+        let missing = DiskVersion::read(&path).unwrap_err();
+        assert_eq!(missing.kind(), io::ErrorKind::NotFound);
+        assert!(!DiskVersion::is_read_conflict(&missing));
+        fs::write(&path, "content").unwrap();
+        let file = File::open(&path).unwrap();
+        fs::rename(&path, dir.path().join("elsewhere.txt")).unwrap();
+        let error = DiskVersion::read_opened(&path, path.clone(), file).unwrap_err();
+        assert!(DiskVersion::is_read_conflict(&error));
+        assert!(!DiskVersion::is_read_conflict(&io::Error::other(
+            "file changed while reading"
+        )));
     }
 
     #[test]

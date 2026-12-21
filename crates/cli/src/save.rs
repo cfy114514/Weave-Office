@@ -78,7 +78,7 @@ fn checked_target(
             }
             let original = match input {
                 Some(version) => version,
-                None => DiskVersion::read(&resolved)?,
+                None => snapshot(&resolved)?,
             };
             if original.path() != resolved {
                 return Err(changed(path));
@@ -278,6 +278,18 @@ impl<'a> Target<'a> {
         doc.path = Some(path.clone());
         Ok(json!({"path": path, "bytes": bytes.len()}))
     }
+}
+
+/// A race while opening the input or an existing output is the same
+/// conflict to a script as a race during the final replacement.
+pub(crate) fn snapshot(path: &Path) -> Result<DiskVersion, CliError> {
+    DiskVersion::read(path).map_err(|error| {
+        if DiskVersion::is_read_conflict(&error) {
+            changed(path)
+        } else {
+            CliError::new("io", format!("{}: {error}", path.display()))
+        }
+    })
 }
 
 fn changed(path: &Path) -> CliError {

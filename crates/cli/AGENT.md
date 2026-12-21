@@ -26,8 +26,10 @@ commands drive the same engines as the editors, so files look exactly as they wi
    require a destination distinct from the input. A dry run of `create`, `export` or an edit
    with `--out` checks the destination path and output format and skips serialization.
    Before publishing an in-place edit the CLI checks that the input still resolves
-   to the same file and contains the bytes it opened. On `file_changed`, inspect
-   the current document before retrying. An explicit engine command that writes
+   to the same file and contains the bytes it opened. On `file_busy`, let the
+   current writer finish. On `file_changed`, inspect the current document and
+   any backup directory named in the suggestion before retrying. Write to a new
+   path if the revisions need to be compared. An explicit engine command that writes
    its own files runs outside this check. When publishing a copy, the destination
    must still match the file checked before encoding. The extension of a symbolic
    link must match its target. In-place edits to .txt and .text preserve the

@@ -1,18 +1,22 @@
 #!/usr/bin/env python3
-"""Exercise last-moment save conflicts using throwaway files on Linux.
+"""Exercise concurrent saves using throwaway files on Linux.
 
-A writer that does not take the editor's lock replaces the target when
+In swap mode, a writer ignoring the editor's lock replaces the target when
 inotify sees it opened for the last check. The writer may arrive too late
 to affect the save. Its bytes and file identity must survive either way.
+In writers mode, four processes edit distinct paragraphs of one file.
+Every edit reported as successful must be present in the final document.
 Run on a local filesystem supporting RENAME_EXCHANGE, such as ext4.
 """
 
 import argparse
 from collections import Counter
+from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import json
 import os
 from pathlib import Path
+import random
 import select
 import struct
 import subprocess
@@ -99,15 +103,68 @@ def check(binary, folder, copy, size):
     raise RuntimeError((out + err)[:500].decode(errors="replace"))
 
 
+def writers(binary, folder, rounds):
+    rng = random.Random(416)
+    counts = Counter()
+    lost = 0
+    target = folder / "四方报价.txt"
+
+    def edit(index, value):
+        command = [binary, "set", target, f"/body/p[{index + 1}]", f"text={value}", "--json"]
+        result = subprocess.run(command, cwd=folder, capture_output=True, timeout=120)
+        data = json.loads(result.stdout)
+        if result.returncode == 0 and data["ok"]:
+            return "ok"
+        error = data.get("error", {})
+        code = error.get("code")
+        if result.returncode == 1 and code in ("file_busy", "file_changed"):
+            return code
+        if result.returncode == 1 and code == "io" and "changed" in error.get("message", ""):
+            return "changed while reading"
+        raise RuntimeError((result.stdout + result.stderr)[:500].decode(errors="replace"))
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        for trial in range(rounds):
+            lines = [f"original-{i}" for i in range(4)]
+            suffix = "内容 Data " * (2_000 if trial % 3 == 0 else 12_000)
+            target.write_bytes("\r\n".join([*lines, suffix]).encode())
+            values = [f"edited-{trial}-{i}" for i in range(4)]
+            order = list(range(4))
+            rng.shuffle(order)
+            futures = {}
+            for i in order:
+                # Also cover a client starting after a previous one finished.
+                if trial % 4 == 1 and len(futures) == 3:
+                    futures[order[0]].result()
+                futures[i] = pool.submit(edit, i, values[i])
+            results = [futures[i].result() for i in range(4)]
+            counts.update(results)
+            actual = target.read_bytes().decode().split("\r\n")
+            if "ok" not in results or len(actual) != 5 or actual[-1] != suffix or any(folder.glob(".weave-*")):
+                raise RuntimeError(f"unexpected output or no successful writer in round {trial + 1}: {results}")
+            for i, status in enumerate(results):
+                if status == "ok" and actual[i] == lines[i]:
+                    lost += 1
+                elif actual[i] != (values[i] if status == "ok" else lines[i]):
+                    raise RuntimeError(f"unexpected text in round {trial + 1}, paragraph {i + 1}")
+    print("concurrent writers", dict(counts), "missing successful edits", lost)
+    if lost:
+        raise RuntimeError("one or more successful edits were lost")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
-    parser.add_argument("--rounds", type=int, default=30, help="attempts per output mode")
+    parser.add_argument("--mode", choices=("swap", "writers"), default="swap")
+    parser.add_argument("--rounds", type=int, default=30, help="writer groups or swaps per output mode")
     args = parser.parse_args()
     if sys.platform != "linux" or args.rounds < 1:
         parser.error("requires Linux and at least one round")
     binary = args.binary.resolve(strict=True)
     with tempfile.TemporaryDirectory(prefix="weave-races-") as folder:
+        if args.mode == "writers":
+            writers(binary, Path(folder), args.rounds)
+            return
         for copy in (False, True):
             counts = Counter()
             for i in range(args.rounds):

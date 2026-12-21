@@ -776,9 +776,7 @@ fn open_for_edit<'a>(o: &'a Opts, file: &'a Path) -> Result<(Doc, EditTarget<'a>
     let target = if let Some(out) = &o.out {
         EditTarget::Copy(save::check_copy(file, out)?)
     } else if !o.dry_run && file.is_file() {
-        let version = DiskVersion::read(file)
-            .map_err(|e| CliError::new("io", format!("{}: {e}", file.display())))?;
-        EditTarget::InPlace(Some(version))
+        EditTarget::InPlace(Some(save::snapshot(file)?))
     } else {
         EditTarget::InPlace(None)
     };
