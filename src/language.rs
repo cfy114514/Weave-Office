@@ -134,11 +134,24 @@ pub fn tr(text: &str) -> &str {
         "另存副本" => "Save a Copy",
         "{stem} - 副本" => "{stem} - Copy",
         "恢复未保存的文档？" => "Recover unsaved documents?",
-        "Weave Office 上次没有正常退出。以下文档有自动保存的副本：" => {
-            "Weave Office did not quit normally last time. These documents have automatically saved copies:"
+        "恢复副本不会改动原件。未勾选的副本下次启动时再提醒。" => {
+            "Recovery opens unsaved copies and leaves the originals alone. Unchecked copies will be offered again next time."
         }
         "恢复" => "Recover",
-        "不恢复" => "Don’t Recover",
+        "恢复所选" => "Recover Selected",
+        "下次再说" => "Remind Me Later",
+        "删除所选…" => "Delete Selected…",
+        "删除所选的 {count} 份恢复副本？" => {
+            "Delete selected recovery copies ({count})?"
+        }
+        "删除后无法撤销。原件和未勾选的副本不会被删除。" => {
+            "You cannot undo this deletion. Originals and unchecked copies will be kept."
+        }
+        "删除副本" => "Delete Copies",
+        "部分恢复副本未能删除。" => "Some recovery copies could not be deleted.",
+        "恢复副本已改变，已跳过 {title}。" => {
+            "The recovery copy changed. Skipped {title}."
+        }
         "无法恢复 {title}：{error}" => "Could not recover {title}: {error}",
         "已打开 {title}，但无法转存恢复副本。原副本已保留。{error}" => {
             "Opened {title} but could not transfer the recovery copy. The original was kept. {error}"

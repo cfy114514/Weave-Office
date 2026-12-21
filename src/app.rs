@@ -1,3 +1,4 @@
+mod restore;
 mod save;
 mod storage;
 #[cfg(test)]
@@ -106,7 +107,7 @@ pub struct WeaveApp {
     /// Automatic recovery, when this run keeps copies of unsaved documents.
     recovery: Option<crate::recovery::Recovery>,
     /// Asking whether to reopen what a crashed run left.
-    restore_prompt: bool,
+    restore_prompt: Option<restore::Prompt>,
     /// The last keyboard or pointer press: copies wait until the person pauses.
     last_input: std::time::Instant,
     close_focus: Option<TabId>,
@@ -138,7 +139,7 @@ impl WeaveApp {
     }
     fn blocking_dialog_open(&self) -> bool {
         self.tab_search.is_some()
-            || self.restore_prompt
+            || self.restore_prompt.is_some()
             || self.save_conflict.is_some()
             || self.close_plan.is_some()
             || self.preferences
@@ -176,7 +177,7 @@ impl WeaveApp {
             close_prompt: None,
             save_conflict: None,
             recovery: None,
-            restore_prompt: false,
+            restore_prompt: None,
             last_input: std::time::Instant::now(),
             close_focus: None,
             error: None,
@@ -212,51 +213,11 @@ impl WeaveApp {
     fn install_recovery(&mut self, result: std::io::Result<crate::recovery::Recovery>) {
         match result {
             Ok(recovery) => {
-                self.restore_prompt = !recovery.found().is_empty();
+                self.restore_prompt = restore::Prompt::new(recovery.found().len());
                 self.recovery = Some(recovery);
             }
             Err(error) => eprintln!("automatic recovery is off: {error}"),
         }
-    }
-    /// Reopen each draft and take over the existing bytes. A failed handoff
-    /// leaves the original pair for the next launch, even on a second crash.
-    pub fn restore_recovered(&mut self) {
-        let Some(recovery) = self.recovery.as_mut() else {
-            return;
-        };
-        let mut errors = Vec::new();
-        for found in recovery.found().to_vec() {
-            let Some(kind) = found.manifest.document_kind() else {
-                continue;
-            };
-            match self.host.restore(
-                kind,
-                &found.manifest.title,
-                &found.file,
-                found.manifest.origin.as_deref(),
-            ) {
-                Ok(id) => {
-                    if let Err(error) = recovery.adopt(id, &found) {
-                        errors.push(
-                            tr("已打开 {title}，但无法转存恢复副本。原副本已保留。{error}")
-                                .replace("{title}", &found.manifest.title)
-                                .replace("{error}", &error.to_string()),
-                        );
-                    }
-                }
-                Err(error) => errors.push(
-                    tr("无法恢复 {title}：{error}")
-                        .replace("{title}", &found.manifest.title)
-                        .replace("{error}", &error),
-                ),
-            }
-        }
-        if errors.is_empty() {
-            recovery.clear_found();
-        } else {
-            self.error = Some(errors.join("\n"));
-        }
-        self.restore_prompt = false;
     }
     /// Copy each unsaved document the person has changed since its last copy, once they pause.
     fn autosave(&mut self, ctx: &egui::Context) {
@@ -1881,6 +1842,10 @@ impl WeaveApp {
             self.file_dialog(ctx);
             return;
         }
+        if self.error.is_none() && self.restore_prompt.is_some() {
+            self.show_recovery(ctx);
+            return;
+        }
         if ctx.input_mut(|i| i.consume_key(egui::Modifiers::NONE, Key::Escape)) {
             if self.error.is_some() {
                 self.error = None;
@@ -2016,65 +1981,15 @@ impl WeaveApp {
                     ));
                 });
         }
-        if self.restore_prompt && self.error.is_none() {
-            let titles: Vec<String> = self
-                .recovery
-                .as_ref()
-                .map(|recovery| {
-                    recovery
-                        .found()
-                        .iter()
-                        .map(|found| found.manifest.title.clone())
-                        .collect()
-                })
-                .unwrap_or_default();
-            let mut choice = None;
-            egui::Modal::new(egui::Id::unique("weave-restore"))
-                .frame(dialog::frame(ctx))
-                .show(ctx, |ui| {
-                    dialog::prepare(ui);
-                    dialog::header(ui, tr("恢复未保存的文档？"));
-                    dialog::body(
-                        ui,
-                        tr("Weave Office 上次没有正常退出。以下文档有自动保存的副本："),
-                    );
-                    for title in &titles {
-                        ui.label(format!("• {title}"));
-                    }
-                    let (discard, restore) = dialog::split_footer(
-                        ui,
-                        |ui| dialog::button(ui, tr("不恢复"), ButtonKind::Destructive),
-                        |ui| dialog::button(ui, tr("恢复"), ButtonKind::Primary),
-                    );
-                    if ui.memory(|memory| memory.focused().is_none()) {
-                        restore.request_focus();
-                    }
-                    choice = if restore.clicked() {
-                        Some(true)
-                    } else if discard.clicked() {
-                        Some(false)
-                    } else {
-                        None
-                    };
-                });
-            match choice {
-                Some(true) => self.restore_recovered(),
-                Some(false) => {
-                    if let Some(recovery) = self.recovery.as_mut() {
-                        recovery.clear_found();
-                    }
-                    self.restore_prompt = false;
-                }
-                None => {}
-            }
-        }
         if let Some(error) = self.error.clone() {
             egui::Modal::new(egui::Id::unique("weave-error"))
                 .frame(dialog::frame(ctx))
                 .show(ctx, |ui| {
                     dialog::prepare(ui);
                     dialog::header(ui, tr("操作未完成"));
-                    dialog::body(ui, &error);
+                    egui::ScrollArea::vertical()
+                        .max_height((ctx.content_rect().height() - 220.0).max(60.0))
+                        .show(ui, |ui| dialog::body(ui, &error));
                     dialog::footer(ui, |ui| {
                         if dialog::button(ui, tr("确定"), ButtonKind::Primary).clicked() {
                             self.error = None;
@@ -3828,7 +3743,7 @@ mod tests {
             .collect();
         let mut app = test_app(host);
         app.enable_recovery_in(root.path());
-        assert!(!app.restore_prompt);
+        assert!(app.restore_prompt.is_none());
         // The person paused: both unsaved documents are copied.
         app.last_input = std::time::Instant::now() - crate::recovery::IDLE;
         app.autosave(&egui::Context::default());
@@ -3839,10 +3754,10 @@ mod tests {
 
         let mut next = test_app(Host::default());
         next.enable_recovery_in(root.path());
-        assert!(next.restore_prompt);
+        assert!(next.restore_prompt.is_some());
         next.restore_recovered();
         assert!(next.error.is_none(), "{:?}", next.error);
-        assert!(!next.restore_prompt);
+        assert!(next.restore_prompt.is_none());
         let mut restored: Vec<(String, bool)> = next
             .host
             .workspace
@@ -3933,7 +3848,7 @@ mod tests {
         drop(app);
         let mut retry = test_app(Host::default());
         retry.enable_recovery_in(root.path());
-        assert!(retry.restore_prompt);
+        assert!(retry.restore_prompt.is_some());
         retry.restore_recovered();
         assert!(retry.error.is_none());
         assert_eq!(retry.host.workspace.tabs().len(), 1);
@@ -3976,7 +3891,7 @@ mod tests {
             close_prompt: None,
             save_conflict: None,
             recovery: None,
-            restore_prompt: false,
+            restore_prompt: None,
             last_input: std::time::Instant::now(),
             close_focus: None,
             error: None,

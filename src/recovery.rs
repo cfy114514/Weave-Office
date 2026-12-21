@@ -57,6 +57,30 @@ impl Manifest {
 pub struct Found {
     pub manifest: Manifest,
     pub file: PathBuf,
+    size: u64,
+    modified: Option<SystemTime>,
+}
+
+impl Found {
+    /// The prompt can be open for a long time. Don't adopt or discard a
+    /// replacement, an incomplete pair, or the target of a new symlink.
+    pub(crate) fn unchanged(&self) -> bool {
+        self.file
+            .parent()
+            .is_some_and(|dir| dir.symlink_metadata().is_ok_and(|m| m.is_dir()))
+            && self.file.symlink_metadata().is_ok_and(|m| {
+                m.is_file() && m.len() == self.size && m.modified().ok() == self.modified
+            })
+            && read_manifest(&self.file.with_extension("json")).as_ref() == Some(&self.manifest)
+    }
+
+    fn discard(&self) -> std::io::Result<()> {
+        if !self.unchanged() {
+            return Err(std::io::Error::other("the recovery copy changed"));
+        }
+        std::fs::remove_file(&self.file)?;
+        std::fs::remove_file(self.file.with_extension("json"))
+    }
 }
 
 enum Task {
@@ -101,8 +125,6 @@ pub struct Recovery {
 struct PreviousRun {
     dir: PathBuf,
     _lock: File,
-    /// Only files recognized at discovery time may be discarded.
-    files: Vec<PathBuf>,
 }
 
 /// The recovery folder: `WEAVE_RECOVERY_DIR`, or `Recovery` beside the settings file.
@@ -182,21 +204,35 @@ impl Recovery {
         &self.found
     }
 
-    /// Delete what previous runs left behind (after its copies were reopened or declined).
+    /// Explicitly discard all complete copies offered for recovery.
     pub fn clear_found(&mut self) {
+        self.discard_selected(&vec![true; self.found.len()]);
+    }
+
+    /// Only the matched pairs shown and confirmed by the user may be deleted.
+    pub(crate) fn discard_selected(&mut self, selected: &[bool]) -> Vec<String> {
+        let mut errors = Vec::new();
+        for (draft, &chosen) in self.found.iter().zip(selected) {
+            if chosen && let Err(error) = draft.discard() {
+                errors.push(format!("{}: {error}", draft.manifest.title));
+            }
+        }
+        self.finish_prompt();
+        errors
+    }
+
+    /// Release the previous locks. Unselected, unrecognized and failed copies
+    /// stay in their original directories so the next launch can offer them.
+    pub(crate) fn finish_prompt(&mut self) {
         self.found.clear();
         for run in self.stale.drain(..) {
             if !run.dir.symlink_metadata().is_ok_and(|meta| meta.is_dir()) {
                 continue;
             }
-            for file in &run.files {
-                let _ = std::fs::remove_file(file);
-            }
             if std::fs::read_dir(&run.dir).is_ok_and(|mut entries| {
                 entries.all(|entry| entry.is_ok_and(|entry| entry.file_name() == LOCK))
             }) {
-                // Windows may defer deletion while the handle is open. All
-                // recognized manifests are gone before releasing this lock.
+                // Windows may defer deletion while the handle is open.
                 drop(run._lock);
                 let _ = std::fs::remove_file(run.dir.join(LOCK));
                 let _ = std::fs::remove_dir(&run.dir);
@@ -216,7 +252,7 @@ impl Recovery {
         let target = name.with_extension(ext);
         let manifest = found.file.with_extension("json");
         let new_manifest = name.with_extension("json");
-        if !found.file.symlink_metadata()?.is_file() || !manifest.symlink_metadata()?.is_file() {
+        if !found.unchanged() {
             return Err(std::io::Error::other("the recovery copy changed"));
         }
         if std::fs::hard_link(&found.file, &target).is_err() {
@@ -543,49 +579,46 @@ fn previous_runs(root: &Path) -> (Vec<Found>, Vec<PreviousRun>) {
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
-        let mut files = Vec::new();
+        let before = found.len();
         for entry in entries.flatten() {
             let path = entry.path();
-            // File names and paths are metadata, never document payloads.
-            if !is_manifest(&path)
-                || !entry
-                    .metadata()
-                    .is_ok_and(|m| m.is_file() && m.len() <= 1 << 20)
-            {
-                continue;
-            }
-            let Ok(bytes) = std::fs::read(&path) else {
-                continue;
-            };
-            let Ok(manifest) = serde_json::from_slice::<Manifest>(&bytes) else {
-                files.push(path);
+            let Some(manifest) = read_manifest(&path) else {
                 continue;
             };
             let Some(kind) = manifest.document_kind() else {
                 continue;
             };
             let document = path.with_extension(crate::host::extension(kind));
-            match document.symlink_metadata() {
-                Ok(meta) if meta.is_file() && meta.len() <= MAX_COPY as u64 => {
-                    files.push(path);
-                    files.push(document.clone());
-                    found.push(Found {
-                        manifest,
-                        file: document,
-                    });
-                }
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => files.push(path),
-                _ => {}
+            if let Ok(meta) = document.symlink_metadata()
+                && meta.is_file()
+                && meta.len() <= MAX_COPY as u64
+            {
+                found.push(Found {
+                    manifest,
+                    file: document,
+                    size: meta.len(),
+                    modified: meta.modified().ok(),
+                });
             }
         }
-        stale.push(PreviousRun {
-            dir,
-            _lock: lock,
-            files,
-        });
+        if found.len() > before {
+            stale.push(PreviousRun { dir, _lock: lock });
+        }
     }
     found.sort_by_key(|found| found.manifest.written_ms);
     (found, stale)
+}
+
+fn read_manifest(path: &Path) -> Option<Manifest> {
+    // File names and paths are metadata, never document payloads.
+    if !is_manifest(path)
+        || !path
+            .symlink_metadata()
+            .is_ok_and(|m| m.is_file() && m.len() <= 1 << 20)
+    {
+        return None;
+    }
+    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
 }
 
 fn is_manifest(path: &Path) -> bool {

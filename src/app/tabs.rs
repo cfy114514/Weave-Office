@@ -237,3 +237,59 @@ pub(super) fn display_path(path: &Path) -> String {
     }
     name.into_owned()
 }
+
+/// Draw the two-line label shared by the tab finder and recovery picker.
+/// Returns whether the text was clipped and needs a full-path tooltip.
+pub(super) fn document_caption(
+    ui: &egui::Ui,
+    rect: egui::Rect,
+    kind: DocumentKind,
+    label: &str,
+    location: &str,
+    selected: bool,
+) -> bool {
+    use crate::icons;
+    use egui::{FontId, Rect, vec2};
+    let visuals = ui.visuals();
+    icons::document(
+        ui.painter(),
+        Rect::from_center_size(rect.left_center() + vec2(20.0, 0.0), vec2(22.0, 22.0)),
+        kind,
+    );
+    let color = if selected {
+        visuals.selection.stroke.color
+    } else {
+        visuals.text_color()
+    };
+    let detail = if selected {
+        color
+    } else {
+        visuals.weak_text_color()
+    };
+    let clip = ui.painter().with_clip_rect(rect.shrink2(vec2(8.0, 0.0)));
+    let left = rect.left() + 38.0;
+    let mut title = egui::text::LayoutJob::simple(
+        label.to_owned(),
+        FontId::proportional(14.0),
+        color,
+        (rect.right() - 8.0 - left).max(1.0),
+    );
+    title.wrap.max_rows = 1;
+    title.wrap.break_anywhere = true;
+    let title = clip.layout_job(title);
+    let elided = title.elided;
+    let top = rect.center().y - 8.5 - title.size().y * 0.5;
+    clip.galley(egui::pos2(left, top), title, color);
+    // Keep the immediate parent visible for same-named files under long prefixes.
+    let font = FontId::proportional(12.0);
+    let galley = clip.layout_no_wrap(location.to_owned(), font, detail);
+    let path_rect = Rect::from_min_max(
+        egui::pos2(left, rect.top()),
+        rect.right_bottom() - vec2(8.0, 0.0),
+    );
+    let x = left.min(path_rect.right() - galley.size().x);
+    let y = rect.center().y + 9.0 - galley.size().y * 0.5;
+    clip.with_clip_rect(path_rect)
+        .galley(egui::pos2(x, y), galley, detail);
+    x < left || elided
+}

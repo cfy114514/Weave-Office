@@ -3,8 +3,7 @@
 
 use super::*;
 use crate::icons::{self, Icon};
-use egui::{Align2, FontId, Modifiers, Rect, Sense, vec2};
-use weave_workspace::Workspace;
+use egui::{Align2, FontId, Modifiers, Sense, vec2};
 
 const ROW: f32 = 45.0;
 
@@ -32,10 +31,7 @@ impl WeaveApp {
     pub(super) fn start_tab_search(&mut self, ctx: &egui::Context) {
         if !self.blocking_dialog_open() && !self.host.workspace.tabs().is_empty() {
             self.new_picker = false;
-            self.tab_search = Some(Search::new(
-                &self.host.workspace,
-                ctx.memory(|m| m.focused()),
-            ));
+            self.tab_search = Some(Search::new(&self.host, ctx.memory(|m| m.focused())));
             ctx.request_repaint();
         }
     }
@@ -85,7 +81,8 @@ enum Choice {
 }
 
 impl Search {
-    fn new(workspace: &Workspace, previous_focus: Option<egui::Id>) -> Self {
+    fn new(host: &Host, previous_focus: Option<egui::Id>) -> Self {
+        let workspace = &host.workspace;
         let entries: Vec<_> = workspace
             .tabs()
             .iter()
@@ -93,6 +90,7 @@ impl Search {
                 let location = t
                     .path
                     .as_deref()
+                    .or_else(|| host.origin(t.id))
                     .and_then(Path::parent)
                     .map(tabs::display_path)
                     .unwrap_or_else(|| kind_name(t.kind).to_owned());
@@ -314,42 +312,7 @@ impl Entry {
             };
             ui.painter().rect_filled(rect.shrink(1.0), 5, fill);
         }
-        icons::document(
-            ui.painter(),
-            Rect::from_center_size(rect.left_center() + vec2(20.0, 0.0), vec2(22.0, 22.0)),
-            self.kind,
-        );
-        let color = if selected {
-            visuals.selection.stroke.color
-        } else {
-            visuals.text_color()
-        };
-        let detail = if selected {
-            color
-        } else {
-            visuals.weak_text_color()
-        };
-        let clip = ui.painter().with_clip_rect(rect.shrink2(vec2(8.0, 0.0)));
-        let left = rect.left() + 38.0;
-        let title_rect = clip.text(
-            egui::pos2(left, rect.center().y - 8.5),
-            Align2::LEFT_CENTER,
-            label,
-            FontId::proportional(14.0),
-            color,
-        );
-        // Keep the immediate parent visible for same-named files under long prefixes.
-        let font = FontId::proportional(12.0);
-        let galley = clip.layout_no_wrap(self.location.clone(), font, detail);
-        let path_rect = Rect::from_min_max(
-            egui::pos2(left, rect.top()),
-            rect.right_bottom() - vec2(8.0, 0.0),
-        );
-        let x = left.min(path_rect.right() - galley.size().x);
-        let y = rect.center().y + 9.0 - galley.size().y * 0.5;
-        clip.with_clip_rect(path_rect)
-            .galley(egui::pos2(x, y), galley, detail);
-        if x < left || title_rect.right() > path_rect.right() {
+        if tabs::document_caption(ui, rect, self.kind, &label, &self.location, selected) {
             response
                 .on_hover_ui(|ui| {
                     ui.label(&self.title);
@@ -366,8 +329,9 @@ impl Entry {
 mod tests {
     use super::*;
 
-    fn names() -> Workspace {
-        let mut w = Workspace::default();
+    fn names() -> Host {
+        let mut host = Host::default();
+        let w = &mut host.workspace;
         for (path, title) in [
             ("north/4", "收支.csv"),
             ("south/3", "收支.csv"),
@@ -381,13 +345,35 @@ mod tests {
             .unwrap();
         }
         w.add(DocumentKind::Markdown, "Draft", None).unwrap();
-        w
+        host
+    }
+
+    #[test]
+    fn recovered_copies_are_searchable_by_their_original_folder_without_setting_a_save_target() {
+        let mut host = Host::default();
+        let dir = tempfile::tempdir().unwrap();
+        let draft = dir.path().join("1.txt");
+        std::fs::write(&draft, b"unsaved").unwrap();
+        let id = host
+            .restore(
+                DocumentKind::PlainText,
+                "report.txt",
+                &draft,
+                Some(Path::new("customers/east/report.txt")),
+            )
+            .unwrap();
+        let mut search = Search::new(&host, None);
+        search.query = "east report".into();
+        search.filter();
+        assert_eq!(search.rows, vec![0]);
+        assert!(search.entries[0].dirty);
+        assert!(host.path(id).is_none());
     }
 
     #[test]
     fn match_file_and_parent_in_either_order_and_prefer_a_filename() {
-        let workspace = names();
-        let mut search = Search::new(&workspace, None);
+        let host = names();
+        let mut search = Search::new(&host, None);
         assert_eq!(search.highlighted, 3);
         for (q, expected) in [
             ("收支", vec![0, 1]),
@@ -407,7 +393,10 @@ mod tests {
     fn show(search: &mut Search, ctx: &egui::Context, events: Vec<egui::Event>) -> Choice {
         let input = egui::RawInput {
             events,
-            screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, vec2(1280.0, 800.0))),
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                vec2(1280.0, 800.0),
+            )),
             focused: true,
             ..Default::default()
         };
@@ -435,9 +424,9 @@ mod tests {
 
     #[test]
     fn keyboard_wrap_filter_empty_and_cancel() {
-        let workspace = names();
+        let host = names();
         let ctx = egui::Context::default();
-        let mut search = Search::new(&workspace, None);
+        let mut search = Search::new(&host, None);
         assert_eq!(show(&mut search, &ctx, vec![]), Choice::Pending);
         show(&mut search, &ctx, vec![press(Key::ArrowDown)]);
         assert_eq!(search.highlighted, 0);
@@ -446,7 +435,7 @@ mod tests {
         show(&mut search, &ctx, vec![egui::Event::Text("支".to_owned())]);
         assert_eq!(search.rows, vec![0, 1]);
         show(&mut search, &ctx, vec![press(Key::ArrowDown)]);
-        let id = workspace.tabs()[1].id;
+        let id = host.workspace.tabs()[1].id;
         assert_eq!(
             show(&mut search, &ctx, vec![press(Key::Enter)]),
             Choice::Open(id)
@@ -465,9 +454,9 @@ mod tests {
 
     #[test]
     fn committing_ime_text_never_opens_a_tab_in_the_same_frame() {
-        let workspace = names();
+        let host = names();
         let ctx = egui::Context::default();
-        let mut search = Search::new(&workspace, None);
+        let mut search = Search::new(&host, None);
         show(&mut search, &ctx, vec![]);
         let preedit = egui::Event::Ime(egui::ImeEvent::Preedit {
             text: "shou".into(),
@@ -482,7 +471,7 @@ mod tests {
         assert_eq!(search.rows, vec![0, 1]);
         assert_eq!(
             show(&mut search, &ctx, vec![press(Key::Enter)]),
-            Choice::Open(workspace.tabs()[0].id)
+            Choice::Open(host.workspace.tabs()[0].id)
         );
     }
 }

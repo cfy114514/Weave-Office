@@ -288,7 +288,7 @@ fn unwinding_keeps_the_draft_and_a_broken_snapshot_does_not_kill_the_worker() {
 }
 
 #[test]
-fn a_folder_without_a_complete_copy_offers_nothing() {
+fn incomplete_and_unrecognized_metadata_is_not_offered_or_deleted() {
     let root = tempfile::tempdir().unwrap();
     let dir = root.path().join("run-1-1");
     std::fs::create_dir_all(&dir).unwrap();
@@ -301,7 +301,44 @@ fn a_folder_without_a_complete_copy_offers_nothing() {
     let mut run = Recovery::open(root.path()).unwrap();
     assert!(run.found().is_empty());
     run.clear_found();
-    assert!(!dir.exists());
+    assert!(dir.join("7.json").is_file());
+    assert_eq!(std::fs::read(dir.join("8.json")).unwrap(), b"not json");
+}
+
+#[test]
+fn discard_is_limited_to_the_selected_unchanged_pairs() {
+    let root = tempfile::tempdir().unwrap();
+    let mut run = Recovery::open(root.path()).unwrap();
+    for id in tabs(4) {
+        run.copy(
+            id,
+            DocumentKind::PlainText,
+            "same.txt",
+            None,
+            bytes(b"original"),
+            Instant::now(),
+        );
+    }
+    run.crash();
+    let mut prompt = Recovery::open(root.path()).unwrap();
+    let files: Vec<_> = prompt.found().iter().map(|d| d.file.clone()).collect();
+    assert_eq!(files.len(), 4);
+    std::fs::write(&files[2], b"replacement").unwrap();
+    std::fs::write(files[3].with_extension("json"), b"private").unwrap();
+    let failures = prompt.discard_selected(&[true, false, true, true]);
+    assert_eq!(failures.len(), 2);
+    assert!(!files[0].exists() && !files[0].with_extension("json").exists());
+    assert_eq!(std::fs::read(&files[1]).unwrap(), b"original");
+    assert!(files[1].with_extension("json").exists());
+    assert_eq!(std::fs::read(&files[2]).unwrap(), b"replacement");
+    assert_eq!(std::fs::read(&files[3]).unwrap(), b"original");
+    assert_eq!(
+        std::fs::read(files[3].with_extension("json")).unwrap(),
+        b"private"
+    );
+    // Answering the prompt releases old run locks without waiting for exit.
+    let next = Recovery::open(root.path()).unwrap();
+    assert_eq!(next.found().len(), 2);
 }
 
 #[test]
