@@ -18,7 +18,7 @@ use std::{
     thread::JoinHandle,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
-use weave_workspace::{DocumentKind, TabId};
+use weave_workspace::{DocumentKind, FileStamp, TabId};
 
 /// How long the person must pause before a copy is written, so writing never competes with
 /// typing.
@@ -57,8 +57,8 @@ impl Manifest {
 pub struct Found {
     pub manifest: Manifest,
     pub file: PathBuf,
-    size: u64,
-    modified: Option<SystemTime>,
+    document_stamp: FileStamp,
+    manifest_stamp: FileStamp,
 }
 
 impl Found {
@@ -68,15 +68,17 @@ impl Found {
         self.file
             .parent()
             .is_some_and(|dir| dir.symlink_metadata().is_ok_and(|m| m.is_dir()))
-            && self.file.symlink_metadata().is_ok_and(|m| {
-                m.is_file() && m.len() == self.size && m.modified().ok() == self.modified
+            && FileStamp::read(&self.file).as_ref().ok() == Some(&self.document_stamp)
+            && read_manifest(&self.file.with_extension("json")).is_some_and(|(manifest, stamp)| {
+                manifest == self.manifest && stamp == self.manifest_stamp
             })
-            && read_manifest(&self.file.with_extension("json")).as_ref() == Some(&self.manifest)
     }
 
     fn discard(&self) -> std::io::Result<()> {
         if !self.unchanged() {
-            return Err(std::io::Error::other("the recovery copy changed"));
+            return Err(std::io::Error::other(crate::language::tr(
+                "恢复副本已改变，已保留。请重新启动后核对。",
+            )));
         }
         std::fs::remove_file(&self.file)?;
         std::fs::remove_file(self.file.with_extension("json"))
@@ -255,7 +257,9 @@ impl Recovery {
         let manifest = found.file.with_extension("json");
         let new_manifest = name.with_extension("json");
         if !found.unchanged() {
-            return Err(std::io::Error::other("the recovery copy changed"));
+            return Err(std::io::Error::other(crate::language::tr(
+                "恢复副本已改变，已保留。请重新启动后核对。",
+            )));
         }
         if std::fs::hard_link(&found.file, &target).is_err() {
             copy_new(&found.file, &target)?;
@@ -593,22 +597,21 @@ fn previous_runs(root: &Path) -> (Vec<Found>, Vec<PreviousRun>) {
         let before = found.len();
         for entry in entries.flatten() {
             let path = entry.path();
-            let Some(manifest) = read_manifest(&path) else {
+            let Some((manifest, manifest_stamp)) = read_manifest(&path) else {
                 continue;
             };
             let Some(kind) = manifest.document_kind() else {
                 continue;
             };
             let document = path.with_extension(crate::host::extension(kind));
-            if let Ok(meta) = document.symlink_metadata()
-                && meta.is_file()
-                && meta.len() <= MAX_COPY as u64
+            if let Ok(document_stamp) = FileStamp::read(&document)
+                && document_stamp.size() <= MAX_COPY as u64
             {
                 found.push(Found {
                     manifest,
                     file: document,
-                    size: meta.len(),
-                    modified: meta.modified().ok(),
+                    document_stamp,
+                    manifest_stamp,
                 });
             }
         }
@@ -620,16 +623,27 @@ fn previous_runs(root: &Path) -> (Vec<Found>, Vec<PreviousRun>) {
     (found, stale)
 }
 
-fn read_manifest(path: &Path) -> Option<Manifest> {
+fn read_manifest(path: &Path) -> Option<(Manifest, FileStamp)> {
     // File names and paths are metadata, never document payloads.
-    if !is_manifest(path)
-        || !path
-            .symlink_metadata()
-            .is_ok_and(|m| m.is_file() && m.len() <= 1 << 20)
-    {
+    if !is_manifest(path) {
         return None;
     }
-    serde_json::from_slice(&std::fs::read(path).ok()?).ok()
+    let stamp = FileStamp::read(path).ok()?;
+    if stamp.size() > 1 << 20 {
+        return None;
+    }
+    use std::io::Read;
+    let mut bytes = Vec::with_capacity(stamp.size() as usize);
+    File::open(path)
+        .ok()?
+        .take(stamp.size() + 1)
+        .read_to_end(&mut bytes)
+        .ok()?;
+    if bytes.len() as u64 != stamp.size() {
+        return None;
+    }
+    let manifest = serde_json::from_slice(&bytes).ok()?;
+    Some((manifest, stamp))
 }
 
 fn is_manifest(path: &Path) -> bool {

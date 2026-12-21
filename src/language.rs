@@ -159,6 +159,9 @@ pub fn tr(text: &str) -> &str {
         }
         "删除副本" => "Delete Copies",
         "部分恢复副本未能删除。" => "Some recovery copies could not be deleted.",
+        "恢复副本已改变，已保留。请重新启动后核对。" => {
+            "The recovery copy changed and was kept. Restart the app to review it."
+        }
         "恢复副本已改变，已跳过 {title}。" => {
             "The recovery copy changed. Skipped {title}."
         }

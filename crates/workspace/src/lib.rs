@@ -4,7 +4,7 @@
 use std::path::{Path, PathBuf};
 
 mod disk;
-pub use disk::{CheckedTarget, DiskVersion};
+pub use disk::{CheckedTarget, DiskVersion, FileStamp};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DocumentKind {

@@ -15,6 +15,69 @@ pub struct DiskVersion {
     digest: [u8; 32],
 }
 
+/// A cheap identity check for a regular file. For a pending recovery prompt
+/// we must detect a substituted file without reading all the drafts up front.
+/// Use DiskVersion when an exact content comparison is required.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FileStamp {
+    size: u64,
+    modified: Option<std::time::SystemTime>,
+    #[cfg(unix)]
+    identity: (u64, u64, i64, i64),
+    #[cfg(windows)]
+    identity: (u64, u64, Option<u64>),
+}
+
+impl FileStamp {
+    /// Reject symbolic links. Never keep one open handle per draft.
+    pub fn read(path: &Path) -> io::Result<Self> {
+        let meta = path.symlink_metadata()?;
+        #[cfg(windows)]
+        {
+            if !meta.is_file() {
+                return Err(io::Error::other("expected a regular file"));
+            }
+            Self::from_file(&File::open(path)?)
+        }
+        #[cfg(not(windows))]
+        Self::capture(&meta)
+    }
+
+    fn from_file(file: &File) -> io::Result<Self> {
+        Self::capture(
+            &file.metadata()?,
+            #[cfg(windows)]
+            file,
+        )
+    }
+
+    fn capture(meta: &std::fs::Metadata, #[cfg(windows)] file: &File) -> io::Result<Self> {
+        if !meta.is_file() {
+            return Err(io::Error::other("expected a regular file"));
+        }
+        #[cfg(unix)]
+        use std::os::unix::fs::MetadataExt;
+        #[cfg(windows)]
+        let info = winapi_util::file::information(file)?;
+        Ok(Self {
+            size: meta.len(),
+            modified: meta.modified().ok(),
+            #[cfg(unix)]
+            identity: (meta.dev(), meta.ino(), meta.ctime(), meta.ctime_nsec()),
+            #[cfg(windows)]
+            identity: (
+                info.volume_serial_number(),
+                info.file_index(),
+                info.creation_time(),
+            ),
+        })
+    }
+
+    pub fn size(&self) -> u64 {
+        self.size
+    }
+}
+
 /// Hold the checked file open until publication. On filesystems supporting
 /// locks, a second Weave writer cannot validate the same revision in parallel.
 #[must_use = "keep the checked target alive until the staged file is published"]
@@ -86,10 +149,7 @@ impl DiskVersion {
     }
 
     fn read_opened(requested: &Path, path: PathBuf, mut file: File) -> io::Result<CheckedTarget> {
-        let before = file.metadata()?;
-        if !before.is_file() {
-            return Err(io::Error::other("expected a regular file"));
-        }
+        let before = FileStamp::from_file(&file)?;
         let mut hasher = Sha256::new();
         let mut buf = [0_u8; 32768];
         let mut size = 0;
@@ -101,35 +161,16 @@ impl DiskVersion {
                 Err(e) => return Err(e),
             };
             size += n as u64;
-            if size > before.len() {
+            if size > before.size {
                 return Err(io::Error::other("file grew while reading"));
             }
             hasher.update(&buf[..n]);
         }
-        let after = path.symlink_metadata()?;
-        if !after.is_file()
-            || size != before.len()
-            || size != after.len()
-            || before.modified().ok() != after.modified().ok()
+        // A sync client can replace the name with an equal-length file and
+        // restore its mtime. Our checksum would describe the old open handle.
+        if size != before.size
             || requested.canonicalize()? != path
-        {
-            return Err(io::Error::other("file changed while reading"));
-        }
-        // A sync client can swap in an equal-length file with the same
-        // modified time. The checksum then describes the old, open handle.
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            if before.dev() != after.dev()
-                || before.ino() != after.ino()
-                || before.ctime() != after.ctime()
-                || before.ctime_nsec() != after.ctime_nsec()
-            {
-                return Err(io::Error::other("file changed while reading"));
-            }
-        }
-        #[cfg(windows)]
-        if same_file::Handle::from_file(file.try_clone()?)? != same_file::Handle::from_path(&path)?
+            || FileStamp::read(&path)? != before
         {
             return Err(io::Error::other("file changed while reading"));
         }

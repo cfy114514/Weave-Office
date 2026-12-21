@@ -556,3 +556,63 @@ fn normal_exit_only_removes_the_draft_format_owned_by_its_tab() {
     assert_eq!(std::fs::read(notes).unwrap(), b"keep notes");
     assert_eq!(std::fs::read(same_id).unwrap(), b"keep workbook");
 }
+
+#[test]
+fn a_replacement_with_the_same_time_and_size_cannot_be_restored_or_discarded_unseen() {
+    let root = tempfile::tempdir().unwrap();
+    let mut run = Recovery::open(root.path()).unwrap();
+    let tab = tabs(1)[0];
+    run.copy(
+        tab,
+        DocumentKind::PlainText,
+        "notes.txt",
+        None,
+        bytes(b"old"),
+        Instant::now(),
+    );
+    run.crash();
+    let mut prompt = Recovery::open(root.path()).unwrap();
+    let draft = prompt.found()[0].clone();
+    let old_time = draft.file.metadata().unwrap().modified().unwrap();
+    let mut other = tempfile::NamedTempFile::new_in(draft.file.parent().unwrap()).unwrap();
+    other.write_all(b"new").unwrap();
+    other.as_file().set_modified(old_time).unwrap();
+    drop(other.persist(&draft.file).unwrap());
+    assert_eq!(draft.file.metadata().unwrap().modified().unwrap(), old_time);
+    assert!(!draft.unchanged());
+    assert!(prompt.adopt(tab, &draft).is_err());
+    assert_eq!(prompt.discard_selected(&[true]).len(), 1);
+    assert_eq!(std::fs::read(&draft.file).unwrap(), b"new");
+    assert!(draft.file.with_extension("json").exists());
+    let next = Recovery::open(root.path()).unwrap();
+    assert_eq!(next.found().len(), 1);
+    assert!(next.found()[0].unchanged());
+}
+
+#[test]
+fn replacing_only_the_manifest_also_invalidates_the_prompt() {
+    let root = tempfile::tempdir().unwrap();
+    let mut run = Recovery::open(root.path()).unwrap();
+    run.copy(
+        tabs(1)[0],
+        DocumentKind::PlainText,
+        "same.txt",
+        None,
+        bytes(b"draft"),
+        Instant::now(),
+    );
+    run.crash();
+    let mut prompt = Recovery::open(root.path()).unwrap();
+    let draft = prompt.found()[0].clone();
+    let path = draft.file.with_extension("json");
+    let mut other = tempfile::NamedTempFile::new_in(path.parent().unwrap()).unwrap();
+    other.write_all(&std::fs::read(&path).unwrap()).unwrap();
+    other
+        .as_file()
+        .set_modified(path.metadata().unwrap().modified().unwrap())
+        .unwrap();
+    drop(other.persist(&path).unwrap());
+    assert!(!draft.unchanged());
+    assert_eq!(prompt.discard_selected(&[true]).len(), 1);
+    assert!(path.is_file() && draft.file.is_file());
+}
