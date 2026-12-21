@@ -16,10 +16,13 @@ application, create a DOCX, check its ZIP entries, then reinstall and uninstall.
 They check that the document and a separate user file under the installation directory
 survive, and that bundled notices are removed. The Windows build generates the list
 of notices to uninstall directly from the files staged for that package.
-Both macOS jobs mount the disk image read-only, verify the
-ad-hoc signature and create a DOCX. The Linux jobs extract the archive, create a DOCX
-and check graphical startup under a virtual display. Each Linux and macOS build runs on
-the corresponding CPU architecture.
+The x64 job in the release repository also checks the hashes of the official
+v0.1.5 installer and program, upgrades that installation in place, verifies the
+new executable against the ZIP, and checks the user file again after uninstall.
+Both macOS jobs mount the disk image read-only, verify the ad-hoc signature
+and create a DOCX. The Linux jobs extract the archive and create a DOCX.
+Each Linux and macOS build runs on the corresponding CPU architecture and
+tests native file exchange, rollback and text encoding before packaging.
 
 Before packaging Windows x64, the build runs selected library tests,
 `host_integration` and `hosted_views` in release mode on Windows. They include a
@@ -39,11 +42,18 @@ The Windows job compares every extracted file to the installed copy and runs
 the file checks on both programs. To use the ZIP, extract the entire folder and
 launch `weave-office.exe`. It uses the same per-user settings as the installed app.
 
-The x64 installation job also starts a copy of the extracted executable with
-`--smoke-startup`. It renders three frames and exits normally. The job checks
-that a new profile with Chinese characters in its path contains valid settings.
-This test uses a pinned, SHA-256 verified Mesa software OpenGL driver in a
-temporary folder. The driver stays on the test runner.
+The [window checks](../scripts/smoke-window.py) launch the application with
+`--smoke-startup` on Windows x64 and on both macOS and Linux architectures.
+Each launch renders three frames and exits through normal close handling.
+The checks use fresh profiles with Chinese directory names. They verify
+first-run settings and reload a custom theme, scale and language. On Windows
+and Linux they also confirm that new preferences take precedence after
+migration and leave the old settings intact. Windows covers both a defined
+`HOME` and the temporary directory used by v0.1.5 when `HOME` is absent.
+The Windows x64 job places a pinned, SHA-256 verified Mesa software OpenGL
+driver next to a disposable copy of the extracted program. The driver stays on
+the test runner. Linux uses Xvfb. To check a local build from a desktop session,
+run `python3 scripts/smoke-window.py PATH_TO_WEAVE_OFFICE`.
 
 Each platform runs [the same file checks](../scripts/smoke-release.py) against
 the installed, mounted or extracted executable. These check redirected UTF-8 JSON,
@@ -99,23 +109,38 @@ for arch in arm64 x64; do
 done
 ```
 
-Windows builds run on the local Linux builder through the SSH alias `jamdebian`,
-using Rust 1.95.0, `cargo-xwin`, LLVM/Clang and NSIS. Sync the source checkout
-(excluding `.git`, `target` directories and the machine-local `.cargo/config.toml`)
-to a dedicated directory such as `/home/jam/build/weave-office-release/source`.
-Sync `craft-fonts`, `craft-i18n` (including their Git metadata for revision checks),
-and `weave-document-fonts` to a sibling `inputs` directory. Keep all build outputs
-outside the source checkout. On the Linux builder:
+### Native Windows x64
+
+Use PowerShell from the repository root with Python 3.11 or newer, Git, the
+pinned Rust MSVC toolchain, Visual Studio C++ build tools, the Windows SDK,
+LLVM (including `llvm-rc`), NASM and NSIS on the build machine. Start with
+a checkout that preserves LF line endings. The following command prepares
+the pinned inputs, runs the host tests and produces the installer and ZIP
+in a fresh directory under the current user's temporary folder.
+
+```powershell
+$work = Join-Path $env:TEMP ("weave-build-" + [guid]::NewGuid())
+rustup target add x86_64-pc-windows-msvc
+python scripts/build-release.py --arch x64 --work "$work\build" --output "$work\packages"
+Get-ChildItem "$work\packages"
+```
+
+### Cross-compiling Windows packages on Linux
+
+Use Rust 1.95.0, `cargo-xwin`, LLVM/Clang and NSIS. Put the prepared
+`craft-fonts`, `craft-i18n` (including Git metadata for revision checks) and
+`weave-document-fonts` directories in an external `inputs` folder. Set
+`build_dir` to its parent and run the following from the repository root.
 
 ```sh
 export PATH="$HOME/.cargo/bin:$PATH"
 export RUSTUP_TOOLCHAIN=1.95.0
 rustup target add x86_64-pc-windows-msvc aarch64-pc-windows-msvc i686-pc-windows-msvc
-cd /home/jam/build/weave-office-release/source
+build_dir=/path/to/weave-office-release
 python3 scripts/build-windows-app.py \
-  --inputs /home/jam/build/weave-office-release/inputs \
-  --target-dir /home/jam/build/weave-office-release/target \
-  --output /home/jam/build/weave-office-release/installers
+  --inputs "$build_dir/inputs" \
+  --target-dir "$build_dir/target" \
+  --output "$build_dir/installers"
 ```
 
 Use `--arch x64`, `--arch arm64` or `--arch x86` to build a subset, and `--offline`

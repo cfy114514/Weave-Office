@@ -104,6 +104,7 @@ jobs:
           codesign --verify --deep --strict "$app"
           "$app/Contents/MacOS/weave-office" --version
           python "$GITHUB_WORKSPACE/scripts/smoke-release.py" "$app/Contents/MacOS/weave-office"
+          python "$GITHUB_WORKSPACE/scripts/smoke-window.py" "$app/Contents/MacOS/weave-office"
           "$app/Contents/MacOS/weave-office" create example.docx
           unzip -tq example.docx
       - name: Check the extracted Linux package
@@ -117,7 +118,7 @@ jobs:
           python "$GITHUB_WORKSPACE/scripts/smoke-release.py" WeaveOffice-*/weave-office
           WeaveOffice-*/weave-office create example.docx
           unzip -tq example.docx
-          timeout 90s xvfb-run -a WeaveOffice-*/weave-office --smoke-startup
+          xvfb-run -a python "$GITHUB_WORKSPACE/scripts/smoke-window.py" WeaveOffice-*/weave-office
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
           name: package-${{ matrix.os }}-${{ matrix.arch }}
@@ -261,10 +262,10 @@ jobs:
             throw 'Upgraded uninstaller failed or changed personal files'
           }
 
-      - name: Render Windows x64 windows and check new and migrated profiles
+      - name: Render Windows x64 frames and check new and migrated profiles
         if: matrix.arch == 'x64'
         shell: pwsh
-        timeout-minutes: 6
+        timeout-minutes: 10
         run: |
           # Hosted runners lack accelerated OpenGL. Use a pinned Mesa build
           # only beside a disposable copy of the verified executable.
@@ -280,32 +281,8 @@ jobs:
           $app = Join-Path $stage.FullName 'weave-office.exe'
           Copy-Item -LiteralPath $standalone.FullName -Destination $app
           $env:GALLIUM_DRIVER = 'llvmpipe'
-          function Invoke-WindowCheck {
-            $process = Start-Process $app -ArgumentList '--smoke-startup' -WorkingDirectory $stage.FullName -PassThru
-            if (!$process.WaitForExit(90000)) {
-              $process.Kill($true)
-              throw 'Window did not close after rendering three frames'
-            }
-            if ($process.ExitCode -ne 0) { throw "Window startup failed with code $($process.ExitCode)" }
-            Get-Content -Raw -LiteralPath "$env:LOCALAPPDATA\Weave Office\settings.json" | ConvertFrom-Json
-          }
-          $env:LOCALAPPDATA = Join-Path $stage.FullName '测试用户'
-          $settings = Invoke-WindowCheck
-          if ($settings.scale -le 0 -or !$settings.theme -or !$settings.language) {
-            throw 'Window did not write valid settings'
-          }
-          $env:LOCALAPPDATA = Join-Path $stage.FullName '迁移用户'
-          $env:HOME = Join-Path $stage.FullName '旧配置'
-          $old = Join-Path $env:HOME 'Library\Application Support\Weave Office'
-          New-Item -ItemType Directory -Path $old -Force | Out-Null
-          $legacy = Join-Path $old 'settings.json'
-          [System.IO.File]::WriteAllText($legacy, '{"theme":"dark","scale":1.25}')
-          $legacyHash = (Get-FileHash -LiteralPath $legacy).Hash
-          $migrated = Invoke-WindowCheck
-          if ($migrated.scale -ne 1.25 -or $migrated.theme -ne 'dark' -or
-              (Get-FileHash -LiteralPath $legacy).Hash -ne $legacyHash) {
-            throw 'Settings migration failed or changed the legacy file'
-          }
+          python scripts/smoke-window.py "$app"
+          if ($LASTEXITCODE -ne 0) { throw 'Window or settings migration check failed' }
 
   attach:
     name: Attach builds and checksums to the draft
