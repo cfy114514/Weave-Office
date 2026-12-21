@@ -168,6 +168,7 @@ def main() -> None:
                            "app::editing_tests::dismissing_a_save_dialog_",
                            "ui::tests::coalesced_", "lines::tests::", "tests::mixed_",
                            "tests::legacy_aliases_", "tests::encoding_switch_",
+                           "engines::tests::unformatted_", "tests::text_edits_reject_object_",
                            "printing::windows_pdf_renderer_loads_without_printing",
                            "tests::inserting_and_removing_rows_", "tests::deleting_repeated_lines_",
                            "tests::explicit_conversion_only_"],

@@ -102,6 +102,12 @@ def check(binary, folder):
     if marker["code"] != "encoding" or note.read_bytes() != saved:
         raise ValueError("Saving a character that would become a BOM changed the original file")
 
+    marked = "one\r\ntwo\ufffc三\r\n".encode("utf-8")
+    note.write_bytes(marked)
+    error = run("set", note.name, "/body/p[1]", "text=edited", expect=1)
+    if error["code"] != "encoding" or note.read_bytes() != marked:
+        raise ValueError("Editing the first paragraph dropped an object marker from another line")
+
     note.write_bytes(b"\xff\xfe" + "开头\n保留\n".encode("utf-16-le"))
     run("set", note.name, "/body/p[1]", "text=已编辑")
     if note.read_bytes() != b"\xff\xfe" + "已编辑\n保留\n".encode("utf-16-le"):

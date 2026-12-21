@@ -197,9 +197,38 @@ fn engine(e: impl std::fmt::Display) -> CliError {
     CliError::new("engine", e.to_string())
 }
 
+/// Plain paragraphs already hold the exact text we need. Don't build a
+/// second rich document, clone each run, and then strip the formatting.
+/// Fall back as a unit so lists, fields, tables, symbols, hidden text and
+/// tracked deletions always go through the normal Word exporter.
+fn unformatted_text(doc: &wordcraft_doc::Document) -> Option<String> {
+    use wordcraft_doc::para::{COLUMN_BREAK, LINE_BREAK, OBJ, PAGE_BREAK};
+
+    if !doc.numbering.nums.is_empty() {
+        return None;
+    }
+    let mut lines = Vec::with_capacity(doc.body.len());
+    for block in &doc.body {
+        let p = block.as_para()?;
+        match p.runs.as_slice() {
+            [] if p.text.is_empty() => {}
+            [run] if run.len == p.text.len() && run.props.is_empty() => {}
+            _ => return None,
+        }
+        if !p.objects.is_empty() || p.text.contains([LINE_BREAK, PAGE_BREAK, COLUMN_BREAK, OBJ]) {
+            return None;
+        }
+        lines.push(p.text.as_str());
+    }
+    Some(lines.join("\r\n"))
+}
+
 /// Retain Word's UTF-8 / CRLF buffer until the caller knows which line
-/// endings it needs. The exporter also supplies list labels and table text.
+/// endings it needs.
 pub(crate) fn word_text(s: &wordcraft_engine::Session) -> Result<String, CliError> {
+    if let Some(text) = unformatted_text(&s.doc) {
+        return Ok(text);
+    }
     let bytes = wordcraft_engine::io::save_bytes("out.txt", &s.doc).map_err(engine)?;
     String::from_utf8(bytes).map_err(engine)
 }
@@ -346,9 +375,15 @@ impl Doc {
             return Err(unknown_command(self.kind(), id));
         }
         match self {
-            Doc::Word(s) => s
-                .run(id, &params)
-                .map_err(|e| params_or_engine(id, e.to_string())),
+            Doc::Word(s) => {
+                if id == "text.insert"
+                    && let Some(text) = params.get("text").and_then(Value::as_str)
+                {
+                    crate::save::plain::check_insert(s.path.as_deref(), text)?;
+                }
+                s.run(id, &params)
+                    .map_err(|e| params_or_engine(id, e.to_string()))
+            }
             Doc::Sheet(s) => s
                 .execute_headless(id, params)
                 .map_err(|e| params_or_engine(id, e.to_string())),
@@ -838,4 +873,69 @@ fn pdf_text(v: &Value) -> String {
         .and_then(Value::as_str)
         .unwrap_or_default()
         .to_string()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wordcraft_doc::{Block, CharProps, Document, ListKind, Paragraph, Table, para_block};
+
+    #[test]
+    fn unformatted_paragraphs_match_the_word_exporter_byte_for_byte() {
+        for text in [
+            "",
+            "\n\n",
+            "中文🐦\tÄ\n\n \t \nfin\n",
+            "word\u{2028}line\n\nend",
+        ] {
+            let doc = Document::from_text(text);
+            let expected = wordcraft_engine::io::save_bytes("out.txt", &doc).unwrap();
+            assert_eq!(unformatted_text(&doc).unwrap().into_bytes(), expected);
+        }
+    }
+
+    #[test]
+    fn unformatted_export_defers_non_literal_paragraphs_to_word() {
+        let check = |doc: Document| {
+            assert!(unformatted_text(&doc).is_none());
+            let expected = wordcraft_engine::io::save_bytes("out.txt", &doc).unwrap();
+            let session = wordcraft_engine::Session::new(doc);
+            assert_eq!(word_text(&session).unwrap().as_bytes(), expected);
+        };
+        for props in [
+            CharProps {
+                hidden: Some(true),
+                ..Default::default()
+            },
+            CharProps {
+                del: Some(0),
+                ..Default::default()
+            },
+            CharProps {
+                font: Some("Symbol".into()),
+                ..Default::default()
+            },
+        ] {
+            let mut doc = Document::from_text("unchanged");
+            doc.body
+                .push(para_block(Paragraph::with_text("abc", props)));
+            check(doc);
+        }
+        for separator in ['\n', '\u{000c}', '\u{000e}'] {
+            let mut doc = Document::new();
+            doc.body = vec![para_block(Paragraph::with_text(
+                &format!("one{separator}two"),
+                CharProps::default(),
+            ))];
+            check(doc);
+        }
+        let mut list = Document::from_text("list");
+        list.numbering.add_list(ListKind::Numbered);
+        check(list);
+        let mut table = Document::from_text("first");
+        table
+            .body
+            .insert(0, Block::Table(Table::new(1, 2, 256.)).into());
+        check(table);
+    }
 }

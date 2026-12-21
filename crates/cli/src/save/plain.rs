@@ -5,8 +5,40 @@
 
 use crate::CliError;
 use std::borrow::Cow;
+use std::path::Path;
 use weave_text_format::{Format, LineEnding, TextEncoding, decode_raw, encode};
+use wordcraft_doc::para::OBJ;
 use wordcraft_engine::io::decode_text;
+
+pub(crate) fn is_text_path(path: &Path) -> bool {
+    path.extension()
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("txt") || ext.eq_ignore_ascii_case("text"))
+}
+
+// Word reserves U+FFFC for embedded objects. The plain text importer also
+// filters non-text controls, even when the encoding itself is lossless.
+fn unsupported(text: &str) -> Option<char> {
+    text.chars()
+        .find(|&c| c == OBJ || (c.is_control() && !matches!(c, '\t' | '\r' | '\n')))
+}
+
+pub(crate) fn check_insert(path: Option<&Path>, text: &str) -> Result<(), CliError> {
+    let rejected = if path.is_some_and(is_text_path) {
+        unsupported(text)
+    } else {
+        text.contains(OBJ).then_some(OBJ)
+    };
+    if let Some(c) = rejected {
+        return Err(CliError::new(
+            "invalid_params",
+            format!(
+                "text.insert cannot preserve U+{:04X} as literal text",
+                c as u32
+            ),
+        ));
+    }
+    Ok(())
+}
 
 fn lossy() -> CliError {
     CliError::new(
@@ -33,6 +65,16 @@ fn source(bytes: &[u8]) -> Result<(Cow<'_, str>, Format), CliError> {
             }
         }
         return Err(lossy());
+    }
+    // Word reads valid UTF-8 directly. Check it only once and let restore
+    // identify unsupported controls even in short, otherwise binary-looking
+    // text. A leading BOM is consumed exactly once.
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        let body = text.strip_prefix('\u{feff}');
+        return Ok((
+            Cow::Borrowed(body.unwrap_or(text)),
+            make(TextEncoding::Utf8, body.is_some()),
+        ));
     }
     let (raw, encoding, bom) = decode_raw(bytes).map_err(|_| lossy())?;
     let format = make(encoding, bom);
@@ -66,13 +108,15 @@ fn line_endings(raw: &str, exported: String) -> String {
 
 pub(super) fn restore(bytes: &[u8], exported: String) -> Result<Vec<u8>, CliError> {
     let (raw, format) = source(bytes)?;
-    // The document importer skips non-text controls. Do not silently drop
-    // them from the original even if their encoding can be reproduced.
-    if raw
-        .chars()
-        .any(|c| c.is_control() && !matches!(c, '\t' | '\r' | '\n'))
-    {
-        return Err(lossy());
+    if let Some(c) = unsupported(&raw) {
+        return Err(CliError::new(
+            "encoding",
+            format!(
+                "the document importer cannot preserve U+{:04X} in the source",
+                c as u32
+            ),
+        )
+        .suggest("edit this file in a plain text editor"));
     }
     let text = line_endings(&raw, exported);
     // UTF-8 is already verified by String. Without a BOM or NUL it cannot

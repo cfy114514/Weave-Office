@@ -1885,6 +1885,47 @@ fn in_place_text_edits_keep_bom_endianness_and_line_endings() {
 }
 
 #[test]
+fn text_edits_reject_object_markers_and_filtered_controls_without_losing_data() {
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    for name in ["notes.txt", "notes.TeXt"] {
+        let file = dir.join(name);
+        for marker in ['\u{fffc}', '\u{1b}', '\u{000c}', '\u{000e}', '\u{0085}'] {
+            let codepoint = format!("U+{:04X}", marker as u32);
+            let before = format!("first\r\nretain{marker}this\r\n");
+            std::fs::write(&file, &before).unwrap();
+            let e = err(dir, &["set", name, "/body/p[1]", "text=edited"], "").1;
+            assert_eq!(e["code"], "encoding");
+            assert!(e["message"].as_str().unwrap().contains(&codepoint));
+            assert_eq!(std::fs::read(&file).unwrap(), before.as_bytes());
+
+            std::fs::write(&file, "old").unwrap();
+            let input = format!("text=ab{marker}cd");
+            for args in [
+                ["set", name, "/body/p[1]", &input],
+                ["run", name, "text.insert", &input],
+            ] {
+                let e = err(dir, &args, "").1;
+                assert_eq!(e["code"], "invalid_params");
+                assert!(e["message"].as_str().unwrap().contains(&codepoint));
+                assert_eq!(std::fs::read(&file).unwrap(), b"old");
+            }
+        }
+        let batch = json!([
+            {"set":"/body/p[1]", "props":{"text":"edited"}},
+            {"add":"/body","type":"paragraph","props":{"text":"a\u{fffc}b"}}
+        ]);
+        assert_eq!(
+            err(dir, &["batch", name], &batch.to_string()).1["code"],
+            "batch_failed"
+        );
+        assert_eq!(std::fs::read(&file).unwrap(), b"old");
+        ok(dir, &["set", name, "/body/p[1]", "text=合法\t\u{fffd}🐦"]);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "合法\t\u{fffd}🐦");
+    }
+}
+
+#[test]
 fn legacy_text_either_round_trips_or_keeps_the_original_bytes() {
     use weave_text_format::{Format, LineEnding, TextEncoding, encode};
     let temp = tempfile::tempdir().unwrap();

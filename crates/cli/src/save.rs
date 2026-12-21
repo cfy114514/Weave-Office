@@ -3,7 +3,7 @@
 //! destination filesystem. A conflict during rollback keeps any displaced
 //! versions and reports their location to the caller.
 
-mod plain;
+pub(crate) mod plain;
 
 use std::fs::{File, Permissions};
 use std::io::ErrorKind;
@@ -316,9 +316,7 @@ pub(crate) fn replace(
     };
     let target = checked_target(path, true, Some(version))?;
     if let Doc::Word(session) = doc
-        && path
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("txt") || ext.eq_ignore_ascii_case("text"))
+        && plain::is_text_path(path)
     {
         let text = crate::engines::word_text(session)?;
         let bytes = plain::restore(
