@@ -197,7 +197,9 @@ impl<'a> Target<'a> {
             {
                 return Err(changed(path));
             }
-            checked.publish(|| staged.persist(&self.path))
+            checked
+                .publish(|| staged.persist(&self.path))
+                .map_err(|_| changed(path))?
         } else {
             if parent(path).canonicalize()?.join(name) != self.path {
                 return Err(changed(path));

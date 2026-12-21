@@ -84,6 +84,8 @@ impl FileStamp {
 #[derive(Debug)]
 pub struct CheckedTarget {
     version: DiskVersion,
+    stamp: FileStamp,
+    requested: PathBuf,
     _file: File,
 }
 
@@ -92,13 +94,21 @@ impl CheckedTarget {
         &self.version
     }
 
+    /// The caller can still be checking permissions and the input path after
+    /// the checksum. Recheck the name at the last possible moment. This is
+    /// not atomic with respect to another program that ignores file locks.
     /// Run just the final rename here. MoveFileEx can reject an existing
     /// destination with an open handle, so release it at the last possible
     /// point on Windows. Unix keeps the lock through the rename.
-    pub fn publish<T>(self, rename: impl FnOnce() -> T) -> T {
+    pub fn publish<T>(self, rename: impl FnOnce() -> T) -> io::Result<T> {
+        if self.requested.canonicalize()? != self.version.path
+            || FileStamp::read(&self.version.path)? != self.stamp
+        {
+            return Err(io::Error::other("file changed before publication"));
+        }
         #[cfg(windows)]
         drop(self);
-        rename()
+        Ok(rename())
     }
 }
 
@@ -179,6 +189,8 @@ impl DiskVersion {
                 path,
                 digest: hasher.finalize().into(),
             },
+            stamp: before,
+            requested: requested.to_owned(),
             _file: file,
         })
     }
@@ -236,5 +248,40 @@ mod tests {
             DiskVersion::before_replace(&file).unwrap().version(),
             &expected
         );
+    }
+
+    #[test]
+    fn substitution_after_the_checksum_cancels_publication() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("notes.txt");
+        fs::write(&path, b"first").unwrap();
+        let original_time = path.metadata().unwrap().modified().unwrap();
+        let checked = DiskVersion::before_replace(&path).unwrap();
+        fs::rename(&path, dir.path().join("archived.txt")).unwrap();
+        let mut other = File::create(&path).unwrap();
+        other.write_all(b"other").unwrap();
+        other.set_modified(original_time).unwrap();
+        drop(other);
+        assert_eq!(path.metadata().unwrap().modified().unwrap(), original_time);
+        assert!(checked
+            .publish(|| panic!("would overwrite the replacement"))
+            .is_err());
+        assert_eq!(fs::read(&path).unwrap(), b"other");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn redirecting_an_alias_after_the_checksum_cancels_publication() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let alias = dir.path().join("alias.txt");
+        for name in ["first.txt", "second.txt"] {
+            fs::write(dir.path().join(name), b"same").unwrap();
+        }
+        symlink("first.txt", &alias).unwrap();
+        let checked = DiskVersion::before_replace(&alias).unwrap();
+        fs::remove_file(&alias).unwrap();
+        symlink("second.txt", &alias).unwrap();
+        assert!(checked.publish(|| panic!("redirected alias")).is_err());
     }
 }

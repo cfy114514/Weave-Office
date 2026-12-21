@@ -116,6 +116,7 @@ impl Target {
                 .map_err(error)?;
             checked
                 .publish(|| staged.persist(path))
+                .map_err(|_| changed())?
                 .map_err(|e| error(e.error))?;
         } else if let Err(e) = staged.persist_noclobber(path) {
             if e.error.kind() == ErrorKind::AlreadyExists {
