@@ -191,10 +191,30 @@ jobs:
           if ((Get-FileHash $csv).Hash -ne $csvHash) { throw "Failed export changed the CSV" }
           $hash = (Get-FileHash $doc).Hash
           $notices = @(Get-ChildItem -LiteralPath "$dir\licenses" -File -Recurse)
+          $appHash = (Get-FileHash -LiteralPath $app).Hash
+          if ("${{ matrix.arch }}" -eq 'x64') {
+            $archive = Get-Item "$env:RUNNER_TEMP\packages\*-windows-x64.zip"
+            $unpacked = Join-Path $env:RUNNER_TEMP 'Unpacked Weave Office'
+            Expand-Archive -LiteralPath $archive.FullName -DestinationPath $unpacked
+            $folder = Join-Path $unpacked $archive.BaseName
+            $standalone = Join-Path $folder 'weave-office.exe'
+            $contents = @(Get-ChildItem -LiteralPath $folder -File -Recurse)
+            if ($contents.Count -ne ($notices.Count + 1) -or
+                (Get-FileHash -LiteralPath $standalone).Hash -ne $appHash) {
+              throw "Unexpected Windows x64 ZIP contents"
+            }
+            foreach ($notice in $notices) {
+              $zipCopy = Join-Path $folder ([IO.Path]::GetRelativePath($dir, $notice.FullName))
+              if ((Get-FileHash -LiteralPath $notice.FullName).Hash -ne (Get-FileHash -LiteralPath $zipCopy).Hash) {
+                throw "ZIP notice mismatch for $zipCopy"
+              }
+            }
+            python scripts/smoke-release.py "$standalone"
+            if ($LASTEXITCODE -ne 0) { throw "Extracted application checks failed" }
+          }
           $kept = "$dir\licenses\weave-document-fonts\个人记录.txt"
           [System.IO.File]::WriteAllText($kept, 'Keep this file 个人记录')
           $keptHash = (Get-FileHash -LiteralPath $kept).Hash
-          $appHash = (Get-FileHash -LiteralPath $app).Hash
           $process = Start-Process $installer.FullName -ArgumentList '/S' -Wait -PassThru
           if ($process.ExitCode -ne 0 -or (Get-FileHash -LiteralPath $app).Hash -ne $appHash -or
               (Get-FileHash -LiteralPath $kept).Hash -ne $keptHash) {
@@ -235,7 +255,7 @@ jobs:
           linux=(WeaveOffice-*-linux-x64.tar.gz)
           [[ "${linux[0]}" =~ ^WeaveOffice-([0-9]+\.[0-9]+\.[0-9]+)-linux-x64\.tar\.gz$ ]]
           version="${BASH_REMATCH[1]}"
-          files=(WeaveOffice-"$version"-{linux-{x64,arm64}.tar.gz,macos-{arm64,x64}.dmg,windows-{x64,arm64,x86}-setup.exe})
+          files=(WeaveOffice-"$version"-{linux-{x64,arm64}.tar.gz,macos-{arm64,x64}.dmg,windows-{x64,arm64,x86}-setup.exe,windows-x64.zip})
           for file in "${files[@]}"; do
             [[ -s "$file" && -f "$file" && ! -L "$file" ]]
           done

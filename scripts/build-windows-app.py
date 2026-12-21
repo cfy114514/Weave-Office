@@ -14,6 +14,7 @@ import struct
 import subprocess
 import tempfile
 import tomllib
+import zipfile
 
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -63,6 +64,18 @@ def write_license_removal(stage: Path) -> None:
             for entry in entries:
                 relative = "\\".join(entry.relative_to(stage).parts)
                 print(f'{action} "$INSTDIR\\{relative}"', file=script)
+
+
+def write_x64_archive(stage: Path, output: Path, version: str) -> Path:
+    """Package exactly the installed program and notices, without the installer."""
+    name = f"WeaveOffice-{version}-windows-x64"
+    archive = stage / (name + ".zip")
+    files = [stage / "weave-office.exe"]
+    files.extend(sorted(p for p in (stage / "licenses").rglob("*") if p.is_file()))
+    with zipfile.ZipFile(archive, "x", zipfile.ZIP_DEFLATED, compresslevel=6) as bundle:
+        for source in files:
+            bundle.write(source, name + "/" + source.relative_to(stage).as_posix())
+    return archive.replace(output / archive.name)
 
 
 def main() -> None:
@@ -171,6 +184,8 @@ def main() -> None:
             package_command = ["makensis", *(f"{prefix}{key}={value}" for key, value in definitions.items())]
             subprocess.run([*package_command, str(ROOT / "packaging/windows/installer.nsi")], check=True)
             print(installer, flush=True)
+            if arch == "x64":
+                print(write_x64_archive(stage, output, version), flush=True)
 
 
 if __name__ == "__main__":

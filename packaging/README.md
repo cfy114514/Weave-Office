@@ -3,8 +3,8 @@
 ## Manual builds on GitHub
 
 The [Build installers workflow](../.github/workflows/build-installers.yml) runs on manual
-dispatch only. It builds the three Windows installers and two macOS disk images listed below,
-plus Linux archives for x86-64 and ARM64. The jobs use the version in the root Cargo manifest,
+dispatch only. It builds three Windows installers, a Windows x64 ZIP, two macOS disk
+images and two Linux archives. The jobs use the version in the root Cargo manifest,
 the pinned Rust toolchain and the checked font and translation inputs. Windows runners use
 MSVC directly. Linux builders can still use `cargo-xwin` as described below.
 
@@ -27,6 +27,11 @@ Windows sharing violation test covering all seven editors, conflict and retry
 checks, and rendering with accessibility enabled in an in-memory egui context.
 For local Windows x64 builds, pass `--test-host` to `scripts/build-windows-app.py`.
 
+For Windows x64 the installer and ZIP use the same executable and licenses.
+The Windows job compares every extracted file to the installed copy and runs
+the file checks on both programs. To use the ZIP, extract the entire folder and
+launch `weave-office.exe`. It uses the same per-user settings as the installed app.
+
 Each platform runs [the same file checks](../scripts/smoke-release.py) against
 the installed, mounted or extracted executable. These check redirected UTF-8 JSON,
 spreadsheet cell coordinates in the saved XML, sparse data up to XFD1048576,
@@ -39,7 +44,7 @@ to the full commit SHA at the head of the default branch. Fill in the release no
 and leave the assets empty. Check the body on GitHub. The upload job rejects blank
 notes and file placeholders beginning with `@`. Run the workflow from that branch
 with `attach_to_draft` checked. After all checks pass, a separate job verifies the draft
-target and uploads the seven packages and `SHA256SUMS.txt`. It cannot replace existing assets
+target and uploads the eight packages and `SHA256SUMS.txt`. It cannot replace existing assets
 or publish a release. Review the checksums, signing status and platform limitations before
 publishing the draft.
 
