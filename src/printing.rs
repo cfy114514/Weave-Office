@@ -10,6 +10,13 @@ use pdfcraft_print::spool::{self, Duplex, Job, Printer};
 use std::sync::mpsc::{self, Receiver, TryRecvError};
 use weave_workspace::TabId;
 
+/// The release runner checks the real system entry point without queuing a job.
+#[cfg(all(windows, target_env = "msvc", test))]
+#[test]
+fn windows_pdf_renderer_loads_without_printing() {
+    let _renderer = spool::windows_pdf_renderer().expect("Windows PDF printing support");
+}
+
 pub struct PrintDialog {
     source: TabId,
     title: String,

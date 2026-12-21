@@ -15,5 +15,8 @@ pdfcraft-content = { workspace = true }
 pdfcraft-model = { workspace = true }
 thiserror = { workspace = true }
 
+[target.'cfg(all(windows, target_env = "msvc"))'.dependencies]
+winsafe = { version = "0.0.29", default-features = false, features = ["kernel"] }
+
 [dev-dependencies]
 pdfcraft-render = { workspace = true }

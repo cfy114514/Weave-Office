@@ -1,5 +1,4 @@
-//! Windows only: embed the app icon and version info (VERSIONINFO) into `weave-office.exe`, so it
-//! shows in Explorer, the Start menu, the taskbar, Alt-Tab and the installer's shortcuts.
+//! Windows only: configure printing and embed the icon and version info in `weave-office.exe`.
 //!
 //! On every other target this does nothing. A missing resource compiler is a warning, so a
 //! cross-compile still links, unless `WEAVE_REQUIRE_WINRES=1` turns it into an error (release
@@ -11,6 +10,13 @@ fn main() {
     println!("cargo:rerun-if-env-changed=WEAVE_REQUIRE_WINRES");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
+    }
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        // Only the native print path uses PdfCreateRenderer. Do not require
+        // Windows.Data.Pdf just to open the editor or run a CLI command.
+        // pdfcraft_print::spool checks the system library before submission.
+        println!("cargo:rustc-link-arg-bin=weave-office=/DELAYLOAD:windows.data.pdf.dll");
+        println!("cargo:rustc-link-arg-bin=weave-office=delayimp.lib");
     }
     let mut res = winresource::WindowsResource::new();
     res.set_icon("assets/app-icon/weave-office.ico")

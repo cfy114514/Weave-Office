@@ -143,13 +143,31 @@ pub(crate) fn printer_options_via_within(
     options
 }
 
+/// Keep the system PDF renderer available throughout submission. The Windows
+/// host delay-loads it so machines without this optional component can still
+/// open files, edit documents and run the CLI. Check the exact entry point
+/// before calling the native print path, without relying on the working
+/// directory or the executable directory to locate the library.
+#[cfg(all(windows, target_env = "msvc"))]
+pub fn windows_pdf_renderer() -> Result<impl Drop, crate::PrintError> {
+    let load = || -> winsafe::SysResult<_> {
+        let folder = winsafe::GetSystemDirectory()?;
+        let library = winsafe::HINSTANCE::LoadLibrary(&format!(r"{folder}\Windows.Data.Pdf.dll"))?;
+        library.GetProcAddress("PdfCreateRenderer")?;
+        Ok(library)
+    };
+    load().map_err(|e| crate::PrintError::Spool(format!("Windows PDF printing is unavailable ({e}). Export a PDF instead.")))
+}
+
 pub fn submit(pdf: &[u8], job: &Job) -> Result<String, crate::PrintError> {
-    craft_print::submit(pdf, job).map_err(|e| crate::PrintError::Spool(e.to_string()))
+    submit_with_progress(pdf, job, &mut |_, _| {})
 }
 
 /// [`submit`], told `(sent, sheets)` as each sheet reaches the spooler (Windows; CUPS takes the
 /// whole PDF at once and reports nothing).
 pub fn submit_with_progress(pdf: &[u8], job: &Job, progress: &mut dyn FnMut(usize, usize)) -> Result<String, crate::PrintError> {
+    #[cfg(all(windows, target_env = "msvc"))]
+    let _renderer = windows_pdf_renderer()?;
     craft_print::submit_with_progress(pdf, job, progress).map_err(|e| crate::PrintError::Spool(e.to_string()))
 }
 

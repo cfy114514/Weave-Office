@@ -38,10 +38,13 @@ def verify_pe(executable: Path, machine: int) -> None:
         stream.seek(header + 24 + 68)
         if stream.read(2) != b"\x02\x00":
             raise ValueError(f"expected a Windows GUI executable: {executable}")
-        # Entry 2 of the PE32/PE32+ data directories holds the icon and VERSIONINFO.
-        stream.seek(header + 24 + (96 if machine == 0x014C else 112) + 2 * 8)
-        if not all(struct.unpack("<II", stream.read(8))):
-            raise ValueError(f"missing Windows resources: {executable}")
+        # PE32/PE32+ entries 2 and 13 hold resources and delayed imports.
+        # Losing the latter would make the optional PDF renderer mandatory.
+        directories = header + 24 + (96 if machine == 0x014C else 112)
+        for index, label in ((2, "Windows resources"), (13, "delay imports")):
+            stream.seek(directories + index * 8)
+            if not all(struct.unpack("<II", stream.read(8))):
+                raise ValueError(f"missing {label}: {executable}")
 
 
 def write_license_removal(stage: Path) -> None:
@@ -164,6 +167,7 @@ def main() -> None:
                            "app::editing_tests::closing_after_typing_",
                            "ui::tests::coalesced_", "lines::tests::", "tests::mixed_",
                            "tests::legacy_aliases_", "tests::encoding_switch_",
+                           "printing::windows_pdf_renderer_loads_without_printing",
                            "tests::inserting_and_removing_rows_", "tests::deleting_repeated_lines_",
                            "tests::explicit_conversion_only_"],
                           ["--test", "host_integration", "--test", "hosted_views"]):
