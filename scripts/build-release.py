@@ -115,6 +115,11 @@ def main() -> None:
     os.environ["CARGO_TARGET_DIR"] = str(work / "target")
     prepare(work / "inputs")
     run("cargo", "fetch", "--locked")
+    # Exercise the native exchange and rollback implementation on Linux and
+    # macOS. Windows runs the MSVC file tests alongside the x64 host tests.
+    if os.name == "posix":
+        run("cargo", "test", "--locked", "--offline", "--release", "--lib",
+            "--package", "weave-workspace", "--package", "weave-text-format")
     if os.name == "nt":
         script("build-windows-app.py", "--inputs", work / "inputs", "--target-dir",
                work / "target", "--output", output, "--arch", args.arch, "--offline",
