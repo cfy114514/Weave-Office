@@ -101,6 +101,7 @@ impl Default for Settings {
 
 pub struct WeaveApp {
     _native_menu: crate::native_file_panel::AppMenu,
+    sent_title: String,
     pub host: Host,
     mounted: Option<TabId>,
     panes: crate::panes::Panes,
@@ -212,6 +213,7 @@ impl WeaveApp {
         cc.egui_ctx.set_fonts(shell_fonts);
         Self {
             _native_menu: crate::native_file_panel::install_app_menu(&cc.egui_ctx),
+            sent_title: String::new(),
             host: Host::default(),
             mounted: None,
             panes: crate::panes::Panes::default(),
@@ -2130,6 +2132,11 @@ impl WeaveApp {
                         None
                     };
                 });
+            if choice.is_some() {
+                // A save may open a file picker, raise a conflict, or continue
+                // closing tabs. Each needs a frame after this modal.
+                ctx.request_repaint();
+            }
             match choice {
                 Some(0) => {
                     self.close_prompt = None;
@@ -2314,7 +2321,12 @@ impl eframe::App for WeaveApp {
                 )
             })
             .unwrap_or_else(|| "Weave Office".into());
-        ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
+        // Even a no-op viewport command asks egui to draw another frame.
+        // Compare what we sent, since some window systems cannot read titles back.
+        if self.sent_title != title {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Title(title.clone()));
+            self.sent_title = title;
+        }
         if !self.allow_exit && !self.actions.is_empty() {
             self.process_actions(&ctx);
         }
@@ -2326,7 +2338,7 @@ impl eframe::App for WeaveApp {
         {
             self.start_window_close(request);
         }
-        if self.close_plan.is_some() {
+        if self.close_plan.is_some() && self.close_prompt.is_none() {
             ctx.request_repaint();
         }
         if let Some(frames) = &mut self.startup_frames {
@@ -3988,6 +4000,7 @@ mod tests {
         let mounted = host.workspace.active();
         WeaveApp {
             _native_menu: crate::native_file_panel::AppMenu::default(),
+            sent_title: String::new(),
             host,
             mounted,
             panes: crate::panes::Panes::default(),

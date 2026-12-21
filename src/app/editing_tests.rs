@@ -92,6 +92,28 @@ impl Running {
             .unwrap_or(0)
     }
 
+    fn title_changes(&self) -> Vec<&str> {
+        self.output.viewport_output[&egui::ViewportId::ROOT]
+            .commands
+            .iter()
+            .filter_map(|command| match command {
+                egui::ViewportCommand::Title(title) => Some(title.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn can_sleep(&mut self) -> bool {
+        // Allow transient layout and animations. A cursor blink or a recovery timer
+        // still lets the event loop sleep between two frames.
+        (0..20).any(|_| {
+            self.pass(Vec::new());
+            !self.output.viewport_output[&egui::ViewportId::ROOT]
+                .repaint_delay
+                .is_zero()
+        })
+    }
+
     fn click(&mut self, pos: egui::Pos2) {
         let button = |pressed| egui::Event::PointerButton {
             pos,
@@ -141,6 +163,66 @@ impl Running {
     fn editor(&mut self, id: TabId) -> &mut crate::editor::Editor {
         &mut self.app.host.documents.get_mut(&id).unwrap().editor
     }
+}
+
+#[test]
+fn idle_windows_can_sleep_in_every_editor() {
+    let mut busy = Vec::new();
+    for kind in [
+        DocumentKind::Text,
+        DocumentKind::Spreadsheet,
+        DocumentKind::Presentation,
+        DocumentKind::Pdf,
+        DocumentKind::PlainText,
+        DocumentKind::Markdown,
+        DocumentKind::RichText,
+    ] {
+        let (mut running, _) = Running::new(kind);
+        if !running.can_sleep() {
+            busy.push((kind, running.ctx.repaint_causes()));
+        }
+    }
+    assert!(busy.is_empty(), "continuous repaint requests: {busy:#?}");
+}
+
+#[test]
+fn window_title_changes_only_when_the_visible_title_changes() {
+    let (mut running, id) = Running::new(DocumentKind::PlainText);
+    let title = running.app.host.workspace.tab(id).unwrap().title.clone();
+    assert!(running.title_changes().is_empty());
+    running.pass(vec![egui::Event::Text("a".into())]);
+    assert_eq!(
+        running.title_changes(),
+        [format!("{title} • — Weave Office")]
+    );
+    running.pass(vec![egui::Event::Text("b".into())]);
+    assert!(running.title_changes().is_empty());
+    running.app.begin_close(Some(id), false);
+    assert!(running.can_sleep(), "the save prompt needs no busy loop");
+    assert_eq!(running.app.close_prompt, Some(id));
+    running.pass(vec![egui::Event::Key {
+        key: Key::Escape,
+        physical_key: Some(Key::Escape),
+        pressed: true,
+        repeat: false,
+        modifiers: egui::Modifiers::NONE,
+    }]);
+    running.idle(4);
+    assert!(running.app.close_plan.is_none());
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("已保存.txt");
+    assert!(running.app.save_to(id, &path, None).unwrap());
+    running.pass(Vec::new());
+    assert_eq!(running.title_changes(), ["已保存.txt — Weave Office"]);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), "ab");
+    running.app.begin_close(Some(id), false);
+    let mut titles = Vec::new();
+    for _ in 0..6 {
+        running.pass(Vec::new());
+        titles.extend(running.title_changes().into_iter().map(str::to_owned));
+    }
+    assert_eq!(titles, ["Weave Office"]);
+    assert!(running.can_sleep());
 }
 
 /// Settled frames need one pass: a font set that the host and an editor keep replacing
