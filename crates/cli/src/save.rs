@@ -16,6 +16,7 @@ use weave_workspace::DiskVersion;
 /// Resolve the destination once so publishing uses the exact path we checked.
 pub(crate) struct Target<'a> {
     requested: &'a Path,
+    copy_of: Option<&'a Path>,
     path: PathBuf,
     permissions: Option<Permissions>,
     /// None means this path did not exist. Never grant permission to overwrite
@@ -83,6 +84,7 @@ fn checked_target(
             }
             Ok(Target {
                 requested: path,
+                copy_of: None,
                 path: resolved,
                 permissions: Some(meta.permissions()),
                 original: Some(original),
@@ -104,6 +106,7 @@ fn checked_target(
             }
             Ok(Target {
                 requested: path,
+                copy_of: None,
                 path: parent(path).canonicalize()?.join(
                     path.file_name()
                         .ok_or_else(|| CliError::new("invalid_path", "missing file name"))?,
@@ -117,18 +120,23 @@ fn checked_target(
 }
 
 /// Export and --out promise a separate copy, even through a symlink.
-pub(crate) fn check_copy<'a>(source: &Path, path: &'a Path) -> Result<Target<'a>, CliError> {
-    let destination = target(path, true)?;
+pub(crate) fn check_copy<'a>(source: &'a Path, path: &'a Path) -> Result<Target<'a>, CliError> {
+    let mut destination = target(path, true)?;
     if destination.permissions.is_some() && source.canonicalize()? == destination.path {
         return Err(
             CliError::new("invalid_path", "the output is the input file")
                 .suggest("choose a different output path"),
         );
     }
+    destination.copy_of = Some(source);
     Ok(destination)
 }
 
-impl Target<'_> {
+impl<'a> Target<'a> {
+    pub(crate) fn requested(&self) -> &'a Path {
+        self.requested
+    }
+
     fn publish<T>(self, write: impl FnOnce(&Path) -> Result<T, CliError>) -> Result<T, CliError> {
         let path = self.requested;
         let name = path
@@ -158,8 +166,8 @@ impl Target<'_> {
             ));
         }
         let file = File::options().write(true).open(&staged)?;
-        if let Some(permissions) = self.permissions {
-            file.set_permissions(permissions)?;
+        if let Some(permissions) = &self.permissions {
+            file.set_permissions(permissions.clone())?;
         }
         file.sync_all()?;
         drop(file);
@@ -167,6 +175,14 @@ impl Target<'_> {
         let published = if let Some(expected) = &self.original {
             if expected.path() != self.path
                 || DiskVersion::read(path).as_ref().ok() != Some(expected)
+                || self.copy_of.is_some_and(|input| {
+                    input
+                        .canonicalize()
+                        .is_ok_and(|current| current == self.path)
+                })
+                || !self.path.symlink_metadata().is_ok_and(|m| {
+                    m.is_file() && self.permissions.as_ref() == Some(&m.permissions())
+                })
             {
                 return Err(changed(path));
             }
@@ -429,6 +445,54 @@ mod tests {
         assert_eq!(error.code, "file_changed");
         assert_eq!(std::fs::read_to_string(copy).unwrap(), "old");
         assert_eq!(std::fs::read_to_string(source).unwrap(), "original");
+    }
+
+    #[test]
+    fn the_encoder_cannot_override_a_new_read_only_setting() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("notes.txt");
+        std::fs::write(&file, "protected").unwrap();
+        let before = file.metadata().unwrap().permissions();
+        let mut locked = before.clone();
+        locked.set_readonly(true);
+        let pending = target(&file, true).unwrap();
+        let result = pending.publish(|staged| {
+            std::fs::write(staged, "our version")?;
+            std::fs::set_permissions(&file, locked)?;
+            Ok(())
+        });
+        let readonly = file.metadata().unwrap().permissions().readonly();
+        std::fs::set_permissions(&file, before).unwrap();
+        assert_eq!(result.unwrap_err().code, "file_changed");
+        assert!(readonly);
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "protected");
+        assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_copy_cannot_replace_the_new_target_of_the_input_link() {
+        use std::os::unix::fs::symlink;
+        let dir = tempfile::tempdir().unwrap();
+        let original = dir.path().join("original.txt");
+        let source = dir.path().join("source.txt");
+        let copy = dir.path().join("output.txt");
+        std::fs::write(&original, "original").unwrap();
+        std::fs::write(&copy, "old").unwrap();
+        symlink(&original, &source).unwrap();
+        let pending = check_copy(&source, &copy).unwrap();
+        let error = pending
+            .publish(|staged| {
+                std::fs::write(staged, "our version")?;
+                std::fs::remove_file(&source)?;
+                symlink(&copy, &source)?;
+                Ok(())
+            })
+            .unwrap_err();
+        assert_eq!(error.code, "file_changed");
+        assert_eq!(std::fs::read_to_string(original).unwrap(), "original");
+        assert_eq!(std::fs::read_to_string(source).unwrap(), "old");
+        assert_eq!(std::fs::read_to_string(copy).unwrap(), "old");
     }
 
     #[test]

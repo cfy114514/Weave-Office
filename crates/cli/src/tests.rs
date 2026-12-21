@@ -5,6 +5,45 @@ use serde_json::{Value, json};
 
 use super::*;
 
+#[cfg(any(unix, windows))]
+#[test]
+fn invalid_unicode_arguments_cannot_target_a_different_file() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut name = OsString::from("draft-");
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        name.push(OsString::from_vec(vec![0xff]));
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStringExt;
+        name.push(OsString::from_wide(&[0xd800]));
+    }
+    name.push(".txt");
+    let bad = dir.path().join(name);
+    let other = dir.path().join("draft-\u{fffd}.txt");
+    std::fs::write(&other, b"unrelated").unwrap();
+    let args = [
+        "set".into(),
+        bad.into_os_string(),
+        "/body/p[1]".into(),
+        "text=update".into(),
+        "--json".into(),
+    ];
+    let outcome = run_os(&args, &mut std::io::empty());
+    let reply: Value = serde_json::from_str(&outcome.stdout).unwrap();
+    assert_eq!(outcome.code, 2);
+    assert_eq!(reply["error"]["code"], "usage");
+    assert!(
+        reply["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("argument 2")
+    );
+    assert_eq!(std::fs::read(other).unwrap(), b"unrelated");
+}
+
 /// Run the CLI with `--json` and stdin `input`; returns the exit code and the envelope.
 fn cli(dir: &Path, args: &[&str], input: &str) -> (i32, Value) {
     let mut full: Vec<String> = args
@@ -261,6 +300,28 @@ fn pdf_tools_get_the_open_document_filled_in() {
     let schema = ok(d, &["commands", "pdf", "page_insert_blank"]);
     assert!(schema["params"]["properties"].get("doc").is_none());
     assert_eq!(schema["params"]["required"], json!(["at"]));
+}
+
+#[test]
+fn an_out_file_changed_while_the_command_runs_is_never_adopted() {
+    let directory = tempfile::tempdir().unwrap();
+    let input = directory.path().join("input.txt");
+    let output = directory.path().join("copy.txt");
+    std::fs::write(&input, "source").unwrap();
+    let options = Opts {
+        out: Some(output.clone()),
+        ..Default::default()
+    };
+    for (other, expected) in [("new", "exists"), ("changed", "file_changed")] {
+        let (mut doc, target) = open_for_edit(&options, &input).unwrap();
+        std::fs::write(&output, other).unwrap();
+        doc.execute("text.insert", json!({"text":"local"})).unwrap();
+        let error = finish(&options, &mut doc, &input, target).unwrap_err();
+        assert_eq!(error.code, expected);
+        assert_eq!(std::fs::read_to_string(&output).unwrap(), other);
+        assert_eq!(std::fs::read_to_string(&input).unwrap(), "source");
+        assert_eq!(directory.path().read_dir().unwrap().count(), 2);
+    }
 }
 
 #[test]

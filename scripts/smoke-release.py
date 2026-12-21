@@ -7,6 +7,7 @@ No source tree, fonts from the build, display, or third-party packages needed.
 
 import argparse
 import json
+import os
 from pathlib import Path
 import subprocess
 import tempfile
@@ -81,6 +82,13 @@ def check(binary, folder):
     run("set", note.name, "/body/p[1]", "text=已编辑")
     if note.read_bytes() != b"\xff\xfe" + "已编辑\n保留\n".encode("utf-16-le"):
         raise ValueError("The edit changed the encoding, line endings or trailing newline")
+
+    if os.name == "posix":
+        other = folder / "draft-\ufffd.txt"
+        other.write_bytes(b"unrelated")
+        run("set", b"draft-\xff.txt", "/body/p[1]", "text=update", expect=2)
+        if other.read_bytes() != b"unrelated":
+            raise ValueError("A non-Unicode argument redirected the write")
 
     doc = "Example.docx"
     run("create", doc)

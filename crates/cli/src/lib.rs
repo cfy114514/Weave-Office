@@ -113,14 +113,26 @@ pub struct Outcome {
 /// Run the CLI on `args` (after the program name) and print what it says. Returns the exit
 /// status.
 pub fn main(args: &[OsString]) -> i32 {
-    let args: Vec<String> = args
-        .iter()
-        .map(|a| a.to_string_lossy().into_owned())
-        .collect();
-    let out = run(&args, &mut std::io::stdin());
+    let out = run_os(args, &mut std::io::stdin());
     print!("{}", out.stdout);
     eprint!("{}", out.stderr);
     out.code
+}
+
+// Every engine command is represented as Unicode. A lossy conversion here
+// can silently point at a *different* file whose name contains U+FFFD.
+fn run_os(args: &[OsString], input: &mut dyn Read) -> Outcome {
+    let mut parsed = Vec::with_capacity(args.len());
+    for (index, arg) in args.iter().enumerate() {
+        let Some(text) = arg.to_str() else {
+            return failure(
+                &CliError::usage(format!("argument {} is not valid Unicode", index + 1)),
+                args.iter().any(|a| a == "--json"),
+            );
+        };
+        parsed.push(text.to_owned());
+    }
+    run(&parsed, input)
 }
 
 /// Run the CLI on `args`, reading stdin from `input` (for `batch`).
@@ -519,8 +531,8 @@ fn dispatch(o: &Opts, input: &mut dyn Read) -> Result<Reply, CliError> {
             let source = Path::new(o.arg(1, "file")?);
             let out = PathBuf::from(o.arg(2, "output file")?);
             o.no_more(3)?;
-            let mut doc = open(o, 1)?;
             let target = save::check_copy(source, &out)?;
+            let mut doc = open(o, 1)?;
             if o.dry_run {
                 doc.kind().output_extension(&out, Output::Export)?;
                 return Ok(
@@ -753,16 +765,24 @@ fn params_of(o: &Opts) -> Result<Value, CliError> {
     Ok(Value::Object(base))
 }
 
-fn open_for_edit(o: &Opts, file: &Path) -> Result<(Doc, Option<DiskVersion>), CliError> {
-    let original = if !o.dry_run && o.out.is_none() && file.is_file() {
-        Some(
-            DiskVersion::read(file)
-                .map_err(|e| CliError::new("io", format!("{}: {e}", file.display())))?,
-        )
+/// Observe the output before opening or editing a potentially large document.
+/// In particular, a long batch must not adopt a newer --out file at the end.
+enum EditTarget<'a> {
+    InPlace(Option<DiskVersion>),
+    Copy(save::Target<'a>),
+}
+
+fn open_for_edit<'a>(o: &'a Opts, file: &'a Path) -> Result<(Doc, EditTarget<'a>), CliError> {
+    let target = if let Some(out) = &o.out {
+        EditTarget::Copy(save::check_copy(file, out)?)
+    } else if !o.dry_run && file.is_file() {
+        let version = DiskVersion::read(file)
+            .map_err(|e| CliError::new("io", format!("{}: {e}", file.display())))?;
+        EditTarget::InPlace(Some(version))
     } else {
-        None
+        EditTarget::InPlace(None)
     };
-    Ok((Doc::open(file, o.password.as_deref())?, original))
+    Ok((Doc::open(file, o.password.as_deref())?, target))
 }
 
 fn run_cmd(o: &Opts) -> Result<Reply, CliError> {
@@ -775,12 +795,12 @@ fn run_cmd(o: &Opts) -> Result<Reply, CliError> {
         .to_string();
     o.no_more(3)?;
     let params = params_of(o)?;
-    let (mut doc, original) = open_for_edit(o, &file)?;
+    let (mut doc, destination) = open_for_edit(o, &file)?;
     if o.dry_run || o.out.is_some() {
         check_deferred_command(doc.kind(), &id, &params)?;
     }
     let result = doc.execute(&id, params)?;
-    let saved = finish(o, &mut doc, &file, original)?;
+    let saved = finish(o, &mut doc, &file, destination)?;
     let reply = if o.json {
         let mut data = json!({"command": id, "saved": saved});
         data["result"] = result;
@@ -800,22 +820,24 @@ fn finish(
     o: &Opts,
     doc: &mut Doc,
     file: &Path,
-    original: Option<DiskVersion>,
+    target: EditTarget<'_>,
 ) -> Result<Option<PathBuf>, CliError> {
-    if let Some(out) = &o.out {
-        let target = save::check_copy(file, out)?;
-        if o.dry_run {
-            doc.kind().output_extension(out, Output::Save)?;
-            return Ok(None);
+    match target {
+        EditTarget::Copy(copy) => {
+            let out = copy.requested();
+            if o.dry_run {
+                doc.kind().output_extension(out, Output::Save)?;
+                return Ok(None);
+            }
+            copy.save(doc)?;
+            Ok(Some(out.to_owned()))
         }
-        target.save(doc)?;
-        return Ok(Some(out.clone()));
+        EditTarget::InPlace(original) if !o.dry_run && (o.save || doc.dirty()) => {
+            save::replace(doc, file, original)?;
+            Ok(Some(file.to_path_buf()))
+        }
+        EditTarget::InPlace(_) => Ok(None),
     }
-    if !o.dry_run && (o.save || doc.dirty()) {
-        save::replace(doc, file, original)?;
-        return Ok(Some(file.to_path_buf()));
-    }
-    Ok(None)
 }
 
 fn batch_cmd(o: &Opts, input: &mut dyn Read) -> Result<Reply, CliError> {
@@ -833,7 +855,7 @@ fn batch_cmd(o: &Opts, input: &mut dyn Read) -> Result<Reply, CliError> {
     };
     let items = parse_batch(&text)?;
     drop(text);
-    let (mut doc, original) = open_for_edit(o, &file)?;
+    let (mut doc, destination) = open_for_edit(o, &file)?;
     let count = items.len();
     let mut results = Vec::new();
     let mut lines = Vec::new();
@@ -882,7 +904,7 @@ fn batch_cmd(o: &Opts, input: &mut dyn Read) -> Result<Reply, CliError> {
         }
         return Err(e);
     }
-    let saved = finish(o, &mut doc, &file, original)?;
+    let saved = finish(o, &mut doc, &file, destination)?;
     let mut reply = if o.json {
         let mut data = json!({"saved":saved});
         data["results"] = Value::Array(results);
@@ -1131,7 +1153,7 @@ fn edit_cmd(o: &Opts) -> Result<Reply, CliError> {
         Value::Object(m) => m,
         _ => Map::new(),
     };
-    let (mut doc, original) = open_for_edit(o, &file)?;
+    let (mut doc, destination) = open_for_edit(o, &file)?;
     let result = match verb {
         "set" => edit::set(&mut doc, &path, &props)?,
         "add" => {
@@ -1145,7 +1167,7 @@ fn edit_cmd(o: &Opts) -> Result<Reply, CliError> {
             edit::remove(&mut doc, &path)?
         }
     };
-    let saved = finish(o, &mut doc, &file, original)?;
+    let saved = finish(o, &mut doc, &file, destination)?;
     let mut data = result;
     data["saved"] = json!(saved);
     let text = format!("{} {}", verb, data["path"].as_str().unwrap_or(&path));
