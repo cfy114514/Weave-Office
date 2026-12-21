@@ -95,7 +95,7 @@ All four run in a single process and share one host:
 
 - **Syntax highlighting:** Rust, JavaScript, TypeScript, Python, Go, C/C++, C#, Java, Kotlin, Swift, PHP, Ruby, Lua, Shell, PowerShell, SQL, Dockerfile, Makefile, JSON, YAML, TOML, INI, HTML, CSS and more.
 - **Editing tools:** line numbers, find and replace, search in folder, go to line, line commands (move, duplicate, delete, join), sort, de-duplicate, change case, trim trailing whitespace, convert indentation, and **JSON formatting**.
-- **Text encoding and line endings** stay intact on save, including detected GBK, UTF-16 and byte order marks. When you insert or delete a block of lines, unchanged lines before and after it keep their original LF, CRLF or CR endings. Use the status bar to convert them to a single style. Files with an unknown extension but text content open as plain text.
+- **Text encoding and line endings** stay intact on save, including detected GBK, UTF-16 and byte order marks. Inserting, deleting or pasting multiple lines preserves the LF, CRLF or CR endings of unaffected lines. Undo restores a deleted line’s original ending even after a save. To convert all line endings, choose a style in the status bar and save. Files with an unknown extension but text content open as plain text.
 
 ### Rich-text editor (in development)
 

@@ -1008,7 +1008,7 @@ fn status_bar(app: &mut TextApp, ui: &mut Ui) {
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 14.0;
-            let format = app.format;
+            let format = app.format();
             let zh = app.zh;
             let mut chosen: Option<(&'static str, Value)> = None;
             let label = if app.mixed_lines().is_some() {
@@ -1018,7 +1018,7 @@ fn status_bar(app: &mut TextApp, ui: &mut Ui) {
             };
             ui.menu_button(small(label.into()), |ui| {
                 ui.label(crate::i18n::tr(zh, "换行符"));
-                if app.saved.mixed.is_some()
+                if app.history.lines().is_some()
                     && ui.button(crate::i18n::tr(zh, "保留原有换行符")).clicked()
                 {
                     chosen = Some(("file.lineEnding", json!({"value": "mixed"})));

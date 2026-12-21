@@ -315,3 +315,92 @@ fn mixed_edits_match_one_keystroke_per_frame() {
         assert_eq!(batch.selection(), individual.selection(), "{name} {keys:?}");
     }
 }
+
+#[test]
+fn deleting_one_selected_line_preserves_the_mixed_utf16_suffix() {
+    let utf16 = |text: &str| -> Vec<u8> {
+        [0xff, 0xfe]
+            .into_iter()
+            .chain(text.encode_utf16().flat_map(u16::to_le_bytes))
+            .collect()
+    };
+    let original = utf16("甲\r\nB\nC\rD\r\nend");
+    let expected = utf16("甲\r\nC\rD\r\nend");
+    let keys = [
+        (Key::Home, Modifiers::COMMAND | Modifiers::CTRL),
+        (Key::ArrowDown, Modifiers::NONE),
+        (Key::Home, Modifiers::NONE),
+        (Key::ArrowDown, Modifiers::SHIFT),
+        (Key::Delete, Modifiers::NONE),
+    ];
+    // Every partition of these five keys into consecutive frames.
+    for boundaries in 0..16 {
+        let mut app = TextApp::from_bytes(Kind::PlainText, "a.txt", &original).unwrap();
+        let ctx = egui::Context::default();
+        ctx.set_os(egui::os::OperatingSystem::Windows);
+        app.select(Selection::caret(app.text().len()));
+        for _ in 0..3 {
+            frame(&mut app, &ctx, 900.0, vec![]).drop_without_applying_deltas();
+        }
+        let mut events = Vec::new();
+        for (index, (key, modifiers)) in keys.into_iter().enumerate() {
+            events.push(shortcut(key, modifiers));
+            if boundaries & (1 << index) != 0 || index == keys.len() - 1 {
+                frame(&mut app, &ctx, 900.0, std::mem::take(&mut events))
+                    .drop_without_applying_deltas();
+            }
+        }
+        assert_eq!(
+            app.text(),
+            "甲\nC\nD\nend",
+            "frame boundaries {boundaries:b}"
+        );
+        assert_eq!(app.recovery_snapshot()().unwrap(), expected);
+        app.save_with(std::path::Path::new("a.txt"), |_, bytes| {
+            assert_eq!(bytes, expected);
+            Ok(())
+        })
+        .unwrap();
+        assert!(app.undo(false));
+        assert_eq!(
+            app.bytes().unwrap(),
+            original,
+            "frame boundaries {boundaries:b}"
+        );
+        let draft = app.recovery_snapshot();
+        assert!(app.undo(true));
+        assert_eq!(app.bytes().unwrap(), expected);
+        assert!(!app.dirty());
+        assert_eq!(draft().unwrap(), original);
+    }
+}
+
+#[test]
+fn pasting_over_a_mixed_selection_keeps_each_replaced_rows_own_separator() {
+    for (paste, expected) in [
+        ("B\nC\n", "A\r\nB\nC\rD\r\nend"),
+        ("M\nN\n", "A\r\nM\nN\rD\r\nend"),
+        ("M\rN\r\n", "A\r\nM\nN\rD\r\nend"),
+        ("M\nN\nO\n", "A\r\nM\nN\rO\rD\r\nend"),
+    ] {
+        let original = "A\r\nB\nC\rD\r\nend";
+        let (mut app, ctx) = replay(Kind::PlainText, "a.txt", original, vec![]);
+        app.select(Selection::new(2, 6));
+        frame(
+            &mut app,
+            &ctx,
+            900.0,
+            vec![egui::Event::Paste(paste.into())],
+        )
+        .drop_without_applying_deltas();
+        assert_eq!(app.bytes().unwrap(), expected.as_bytes(), "{paste:?}");
+        assert_eq!(app.dirty(), original != expected);
+        assert_eq!(app.undo_redo_available().0, original != expected);
+        if app.dirty() {
+            assert!(app.undo(false));
+            assert_eq!(app.bytes().unwrap(), original.as_bytes());
+            assert!(app.undo(true));
+            assert_eq!(app.bytes().unwrap(), expected.as_bytes());
+        }
+    }
+}

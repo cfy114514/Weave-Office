@@ -4,7 +4,7 @@
 //! detected format. Use decode_raw to inspect the original line endings.
 
 mod lines;
-pub use lines::{MixedLines, restore_line_endings};
+pub use lines::{LineChange, MixedLines, restore_line_endings};
 
 use encoding_rs::Encoding;
 

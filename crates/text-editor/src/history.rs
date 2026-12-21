@@ -4,6 +4,7 @@
 use egui::text::CharIndex;
 use std::collections::VecDeque;
 use std::ops::Range;
+use weave_text_format::{LineChange, LineEnding, MixedLines};
 
 const MAX_STEPS: usize = 100;
 const MAX_BYTES: usize = 64 << 20;
@@ -12,6 +13,15 @@ struct Change {
     at: usize,
     removed: String,
     inserted: String,
+    lines: Option<Box<LineChange>>,
+}
+
+/// Only documents opened with mixed separators need this map. A deletion
+/// can make the file uniform, but undo can restore the original mix even
+/// after saving.
+struct TrackedLines {
+    map: MixedLines,
+    fallback: LineEnding,
 }
 
 #[derive(Default)]
@@ -25,11 +35,26 @@ pub(super) struct History {
     undo: VecDeque<Step>,
     redo: Vec<Step>,
     bytes: usize,
+    lines: Option<TrackedLines>,
     /// First and most recent timestamps of a burst of typing.
     typing: Option<(f64, f64)>,
 }
 
 impl History {
+    pub fn track(&mut self, map: Option<MixedLines>, fallback: LineEnding) {
+        self.lines = map.map(|map| TrackedLines { map, fallback });
+    }
+
+    pub fn lines(&self) -> Option<&MixedLines> {
+        self.lines.as_ref().map(|lines| &lines.map)
+    }
+
+    pub fn uniform(&self) -> Option<LineEnding> {
+        self.lines
+            .as_ref()
+            .and_then(|lines| lines.map.uniform(lines.fallback))
+    }
+
     pub fn available(&self) -> (bool, bool) {
         (!self.undo.is_empty(), !self.redo.is_empty())
     }
@@ -74,10 +99,19 @@ impl History {
             .expect("a change always starts or joins a step");
         let change = Change {
             at: range.start,
+            lines: self.lines.as_mut().and_then(|lines| {
+                lines
+                    .map
+                    .edit(text, range.clone(), &inserted, lines.fallback)
+                    .map(Box::new)
+            }),
             removed: removed.to_owned(),
             inserted,
         };
-        let size = change.removed.capacity() + change.inserted.capacity() + size_of::<Change>();
+        let size = change.removed.capacity()
+            + change.inserted.capacity()
+            + size_of::<Change>()
+            + change.lines.as_deref().map_or(0, LineChange::storage_bytes);
         text.replace_range(range, &change.inserted);
         step.changes.push(change);
         step.bytes += size;
@@ -97,6 +131,9 @@ impl History {
         if redo {
             let step = self.redo.pop()?;
             for c in &step.changes {
+                if let (Some(lines), Some(delta)) = (&mut self.lines, &c.lines) {
+                    delta.apply(&mut lines.map, true);
+                }
                 text.replace_range(c.at..c.at + c.removed.len(), &c.inserted);
                 caret = c.at + c.inserted.len();
             }
@@ -104,6 +141,9 @@ impl History {
         } else {
             let step = self.undo.pop_back()?;
             for c in step.changes.iter().rev() {
+                if let (Some(lines), Some(delta)) = (&mut self.lines, &c.lines) {
+                    delta.apply(&mut lines.map, false);
+                }
                 text.replace_range(c.at..c.at + c.inserted.len(), &c.removed);
                 caret = c.at + c.removed.len();
             }

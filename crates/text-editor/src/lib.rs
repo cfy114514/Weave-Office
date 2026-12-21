@@ -26,7 +26,6 @@ use edit::{Edit, Selection};
 use egui::text::{CCursor, CCursorRange};
 use serde_json::{Value, json};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 pub use file::Format;
 pub use syntax::Language;
@@ -69,9 +68,7 @@ struct Find {
 
 #[derive(Default)]
 struct Saved {
-    /// Mixed-line recovery keeps a read-only reference for alignment on
-    /// the worker, without a second full-document copy on the UI thread.
-    text: Arc<String>,
+    text: String,
     format: Format,
     /// Legacy encoding can map several byte sequences to one character.
     verbatim: Option<Vec<u8>>,
@@ -181,8 +178,9 @@ impl TextApp {
             app.wrap = app.language.is_plain();
         }
         app.indent = edit::detect_indent(&text);
+        app.history.track(mixed.clone(), format.line_ending);
         app.saved = Saved {
-            text: Arc::new(text.clone()),
+            text: text.clone(),
             format,
             verbatim: matches!(format.encoding, file::TextEncoding::Legacy(_))
                 .then(|| bytes.to_vec()),
@@ -279,31 +277,27 @@ impl TextApp {
     }
 
     pub fn format(&self) -> Format {
-        self.format
+        let mut format = self.format;
+        if !self.saved.normalize_lines
+            && let Some(style) = self.history.uniform()
+        {
+            format.line_ending = style;
+        }
+        format
     }
 
     /// The bytes [`Self::save`] would write.
     pub fn bytes(&self) -> Result<Vec<u8>, String> {
-        self.bytes_with_lines(self.output_lines().as_ref())
-    }
-
-    fn bytes_with_lines(&self, lines: Option<&file::MixedLines>) -> Result<Vec<u8>, String> {
         if let Some(bytes) = self.original_bytes() {
             return Ok(bytes.to_vec());
         }
-        file::encode_with_lines(&self.text, self.format, lines)
-    }
-
-    fn output_lines(&self) -> Option<file::MixedLines> {
-        self.mixed_lines()
-            .map(|lines| lines.aligned(&self.saved.text, &self.text))
+        file::encode_with_lines(&self.text, self.format(), self.mixed_lines())
     }
 
     fn mixed_lines(&self) -> Option<&file::MixedLines> {
-        self.saved
-            .mixed
-            .as_ref()
-            .filter(|_| !self.saved.normalize_lines)
+        self.history
+            .lines()
+            .filter(|_| !self.saved.normalize_lines && self.history.uniform().is_none())
     }
 
     fn contents_changed(&self) -> bool {
@@ -326,14 +320,9 @@ impl TextApp {
             return Box::new(move || Ok(bytes));
         }
         let text = self.text.clone();
-        let format = self.format;
-        let source = self
-            .mixed_lines()
-            .map(|lines| (lines.clone(), self.saved.text.clone()));
-        Box::new(move || {
-            let mixed = source.map(|(lines, before)| lines.aligned(&before, &text));
-            file::encode_draft(text, format, mixed.as_ref())
-        })
+        let format = self.format();
+        let mixed = self.mixed_lines().cloned();
+        Box::new(move || file::encode_draft(text, format, mixed.as_ref()))
     }
 
     pub fn save(&mut self, path: &Path) -> Result<(), String> {
@@ -347,24 +336,20 @@ impl TextApp {
         path: &Path,
         write: impl FnOnce(&Path, &[u8]) -> Result<(), String>,
     ) -> Result<(), String> {
-        let lines = self.output_lines();
-        let bytes = self.bytes_with_lines(lines.as_ref())?;
+        let bytes = self.bytes()?;
         write(path, &bytes)?;
         if self.contents_changed() {
-            self.saved.normalize_lines = false;
-            self.saved.mixed = lines;
-            if let Some(mixed) = &self.saved.mixed
-                && let Some(style) = mixed.uniform(self.format.line_ending)
-            {
-                self.format.line_ending = style;
-                self.saved.mixed = None;
-            }
-            if let Some(saved) = Arc::get_mut(&mut self.saved.text) {
-                saved.clone_from(&self.text);
+            self.format = self.format();
+            // Only an explicit conversion retires the original separator history.
+            self.saved.mixed = if self.saved.normalize_lines {
+                None
             } else {
-                // A pending snapshot still owns the previous revision.
-                self.saved.text = Arc::new(self.text.clone());
-            }
+                self.history.lines().cloned()
+            };
+            self.history
+                .track(self.saved.mixed.clone(), self.format.line_ending);
+            self.saved.normalize_lines = false;
+            self.saved.text.clone_from(&self.text);
             self.saved.format = self.format;
             self.saved.verbatim = None;
             self.saved.text_changed = false;
@@ -482,7 +467,8 @@ impl TextApp {
         self.sidebar.text_changed();
         self.generation = self.generation.wrapping_add(1);
         // This also detects editing back to the saved contents without using Undo.
-        self.saved.text_changed = self.text != *self.saved.text;
+        self.saved.text_changed =
+            self.text != self.saved.text || self.history.lines() != self.saved.mixed.as_ref();
     }
 
     fn undo(&mut self, redo: bool) -> bool {
@@ -820,13 +806,20 @@ impl TextApp {
             "file.lineEnding" => {
                 let value = params.get("value").and_then(Value::as_str);
                 self.format.line_ending = match value {
-                    Some("mixed") if self.saved.mixed.is_some() => self.saved.format.line_ending,
+                    Some("mixed") if self.history.lines().is_some() => {
+                        self.saved.format.line_ending
+                    }
                     Some("cr") => file::LineEnding::Cr,
                     Some("crlf") => file::LineEnding::CrLf,
                     Some("lf") => file::LineEnding::Lf,
                     _ => return Err(self.tr("不支持此换行符").into()),
                 };
-                self.saved.normalize_lines = self.saved.mixed.is_some() && value != Some("mixed");
+                self.saved.normalize_lines = self.history.lines().is_some()
+                    && value != Some("mixed")
+                    && self.history.uniform() != Some(self.format.line_ending);
+                if !self.saved.normalize_lines && self.history.lines().is_some() {
+                    self.format.line_ending = self.saved.format.line_ending;
+                }
             }
             "file.encoding" => {
                 let previous = self.format;
@@ -1235,6 +1228,92 @@ mod tests {
             TextApp::open(Kind::PlainText, &file).unwrap().text(),
             app.text()
         );
+    }
+
+    #[test]
+    fn deleting_repeated_lines_and_saving_each_revision_preserves_the_exact_endings() {
+        let styles = ["\n", "\r", "\r\n"];
+        let path = Path::new("a.txt");
+        for a in styles {
+            for b in styles {
+                for c in styles {
+                    let rows = [format!("a{a}"), format!("a{b}"), format!("a{c}")];
+                    let original = rows.concat();
+                    for start in 0..3 {
+                        for end in start + 1..=3 {
+                            let mut app =
+                                TextApp::from_bytes(Kind::PlainText, "a.txt", original.as_bytes())
+                                    .unwrap();
+                            let expected = rows[..start].concat() + &rows[end..].concat();
+                            app.apply(Edit {
+                                range: start * 2..end * 2,
+                                text: String::new(),
+                                selection: Selection::caret(start * 2),
+                            });
+                            let draft = app.recovery_snapshot();
+                            for (text, redo) in [
+                                (&expected, None),
+                                (&original, Some(false)),
+                                (&expected, Some(true)),
+                            ] {
+                                if let Some(redo) = redo {
+                                    assert!(app.undo(redo));
+                                }
+                                assert!(app.dirty());
+                                app.save_with(path, |_, data| {
+                                    assert_eq!(
+                                        data,
+                                        text.as_bytes(),
+                                        "{original:?} rows {start}..{end} redo {redo:?}"
+                                    );
+                                    Ok(())
+                                })
+                                .unwrap();
+                                assert_eq!(app.bytes().unwrap(), text.as_bytes());
+                                assert!(!app.dirty());
+                            }
+                            assert_eq!(draft().unwrap(), expected.as_bytes());
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn explicit_conversion_only_retires_separator_history_when_it_succeeds() {
+        let mut app =
+            TextApp::from_bytes(Kind::PlainText, "a.txt", b"A\r\nB\nC\rD\r\nend").unwrap();
+        let path = Path::new("a.txt");
+        app.apply(Edit {
+            range: 2..6,
+            text: String::new(),
+            selection: Selection::caret(2),
+        });
+        app.save_with(path, |_, _| Ok(())).unwrap();
+        assert_eq!(app.bytes().unwrap(), b"A\r\nD\r\nend");
+        assert!(app.mixed_lines().is_none());
+        assert_eq!(app.format().line_ending, file::LineEnding::CrLf);
+        app.command("file.lineEnding", json!({"value":"crlf"}))
+            .unwrap();
+        assert!(!app.dirty());
+        app.command("file.lineEnding", json!({"value":"lf"}))
+            .unwrap();
+        assert!(app.save_with(path, |_, _| Err("disk full".into())).is_err());
+        app.command("file.lineEnding", json!({"value":"mixed"}))
+            .unwrap();
+        assert!(!app.dirty());
+        assert!(app.undo(false));
+        assert_eq!(app.bytes().unwrap(), b"A\r\nB\nC\rD\r\nend");
+        assert!(app.mixed_lines().is_some());
+        app.command("file.lineEnding", json!({"value":"cr"}))
+            .unwrap();
+        app.save_with(path, |_, _| Ok(())).unwrap();
+        assert!(app.undo(true));
+        assert_eq!(app.bytes().unwrap(), b"A\rD\rend");
+        assert!(app.undo(false));
+        assert_eq!(app.bytes().unwrap(), b"A\rB\rC\rD\rend");
+        assert!(!app.dirty());
     }
 
     #[test]

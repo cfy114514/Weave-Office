@@ -212,8 +212,19 @@ pub(super) fn collect(app: &mut TextApp, ui: &Ui) -> (Passes, Batch) {
         let mut first_native = input.events.len();
         let mut last_native = 0;
         let mut actions = Vec::new();
-        for (index, event) in input.events.iter().enumerate() {
+        for (index, event) in input.events.iter_mut().enumerate() {
             let action = match event {
+                Event::Paste(text) if editable => {
+                    // The buffer always uses LF, including pastes from old Mac files.
+                    if text.contains('\r') {
+                        *text = text.replace("\r\n", "\n").replace('\r', "\n");
+                    }
+                    // TextEdit normally deletes a selection and inserts separately.
+                    // Keep a multiline paste as one replacement so the old separators
+                    // are still available when assigning the new rows.
+                    (app.history.lines().is_some() && text.contains('\n'))
+                        .then(|| Action::Text(mem::take(text)))
+                }
                 Event::Ime(ime) if editable => {
                     app.cache.composing =
                         matches!(ime, egui::ImeEvent::Preedit { text, .. } if !text.is_empty());
