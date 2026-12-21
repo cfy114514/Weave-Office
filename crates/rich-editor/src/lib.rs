@@ -122,7 +122,7 @@ impl RichApp {
         if self.images.base() != base.as_deref() {
             self.images.set_base(base);
             // The same relative source can have different dimensions after Save As.
-            self.cache.page = None;
+            self.cache.invalidate_page();
         }
     }
 

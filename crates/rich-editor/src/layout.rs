@@ -9,6 +9,7 @@
 //! children out in a row. Everything else falls back to normal flow.
 
 use crate::dom::{Document, Kind, NodeId};
+use crate::edit;
 use crate::style::{self, Align, Border, Display, Justify, Length, ListStyle, Style, VAlign};
 use egui::text::{LayoutJob, LayoutSection, TextFormat, TextWrapping};
 use egui::{Color32, FontFamily, FontId, Galley, Pos2, Rect, Stroke, Vec2, pos2, vec2};
@@ -81,6 +82,125 @@ pub struct Page {
     pub size: Vec2,
     /// The page's own background (`<body>` or `<html>`), if it sets one.
     pub background: Option<Color32>,
+    pub(crate) order: edit::Index,
+    /// First text item showing each text node or line break.
+    pub(crate) locations: Vec<usize>,
+    bands: Vec<(f32, f32)>,
+}
+
+const BAND_ITEMS: usize = 32;
+
+impl Page {
+    /// Re-shape an edited top-level paragraph using the same inline
+    /// pipeline as a full layout. The old display list and caret indices
+    /// remain valid only if its geometry and target nodes still match.
+    /// A width, height, wrapping or structure change can always fall back.
+    pub(crate) fn refresh_text(
+        &mut self,
+        node: NodeId,
+        doc: &Document,
+        styles: &[Style],
+        ctx: &egui::Context,
+        families: &Families,
+        page_width: f32,
+    ) -> Option<(usize, usize)> {
+        let at = *self.locations.get(node)?;
+        let Item::Text {
+            node: block,
+            pos,
+            galley,
+            map,
+        } = self.items.get_mut(at)?
+        else {
+            return None;
+        };
+        let block = *block;
+        let parent = doc.node(block).parent?;
+        let style = styles.get(block)?;
+        let width = galley.job.wrap.max_width;
+        if (parent != crate::dom::ROOT && doc.name(parent) != Some("body"))
+            || styles.get(parent)?.display != Display::Block
+            || style.display != Display::Block
+            || !matches!(
+                doc.name(block),
+                Some("p" | "h1" | "h2" | "h3" | "h4" | "h5" | "h6")
+            )
+            || !width.is_finite()
+            || width <= 1.0
+        {
+            return None;
+        }
+        let mut cx = Cx {
+            doc,
+            styles,
+            ctx,
+            families,
+            images: &mut (),
+            items: vec![],
+        };
+        let mut run = cx.new_run(style, width);
+        let mut pieces = Vec::new();
+        let mut first = true;
+        for &id in doc.children(block) {
+            cx.collect(id, None, &mut run, &mut pieces, style, width, &mut first);
+            if !pieces.is_empty() {
+                return None; // Sibling images, nested blocks, or inline atoms.
+            }
+        }
+        cx.finish_job(run, &mut pieces, style);
+        let Piece::Text(run) = pieces.pop()? else {
+            return None;
+        };
+        if map.len() != run.map.len()
+            || !map
+                .iter()
+                .zip(&run.map)
+                .all(|(a, b)| match (&a.target, &b.target) {
+                    (Target::Text { node: x, .. }, Target::Text { node: y, .. }) => x == y,
+                    _ => a.target == b.target,
+                })
+        {
+            return None;
+        }
+        let next = ctx.fonts_mut(|fonts| fonts.layout_job(run.job));
+        if next.rect.y_range() != galley.rect.y_range()
+            || next.rect.max.x + pos.x > self.size.x
+            || (self.size.x > page_width && galley.rect.max.x + pos.x >= self.size.x)
+        {
+            return None;
+        }
+        let counts = (character_count(galley), character_count(&next));
+        *map = run.map.into();
+        *galley = next;
+        Some(counts)
+    }
+
+    /// Tables and flex rows can paint out of vertical order. Cull groups
+    /// by their combined height without changing the painter's stacking order.
+    pub(crate) fn candidates(&self, clip: Rect) -> impl Iterator<Item = usize> + '_ {
+        self.items
+            .chunks(BAND_ITEMS)
+            .enumerate()
+            .filter_map(move |(i, chunk)| {
+                if let Some(&(top, bottom)) = self.bands.get(i)
+                    && (top > clip.max.y || bottom < clip.min.y)
+                {
+                    return None;
+                }
+                let start = i * BAND_ITEMS;
+                Some(start..start + chunk.len())
+            })
+            .flatten()
+    }
+}
+
+pub(crate) fn character_count(galley: &Galley) -> usize {
+    galley
+        .job
+        .text
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .count()
 }
 
 /// Sizes of pictures, by `src`.
@@ -122,10 +242,20 @@ pub fn layout(
     families: &Families,
     images: &mut dyn ImageSizes,
 ) -> Page {
-    let styles = style::compute_all(doc);
+    layout_styled(doc, width, ctx, families, images, &style::compute_all(doc))
+}
+
+pub(crate) fn layout_styled(
+    doc: &Document,
+    width: f32,
+    ctx: &egui::Context,
+    families: &Families,
+    images: &mut dyn ImageSizes,
+    styles: &[Style],
+) -> Page {
     let mut cx = Cx {
         doc,
-        styles: &styles,
+        styles,
         ctx,
         families,
         images,
@@ -141,16 +271,46 @@ pub fn layout(
     let background = styles[body]
         .background
         .or_else(|| doc.find("html").and_then(|html| styles[html].background));
-    // Content wider than the page (a fixed-width table) widens it.
-    let right = cx
-        .items
-        .iter()
-        .map(|item| item.rect().max.x)
-        .fold(width, f32::max);
+    // Build once, after all table/flex translations have settled. Reuse the
+    // text locations and vertical bounds through every caret move and scroll.
+    let mut locations = vec![usize::MAX; doc.nodes.len()];
+    let mut right = width;
+    let mut bands = Vec::with_capacity(cx.items.len().div_ceil(BAND_ITEMS));
+    for (i, item) in cx.items.iter().enumerate() {
+        let rect = item.rect();
+        right = right.max(rect.max.x);
+        if i % BAND_ITEMS == 0 {
+            bands.push((f32::INFINITY, f32::NEG_INFINITY));
+        }
+        let band = &mut bands[i / BAND_ITEMS];
+        if rect.is_finite() {
+            band.0 = band.0.min(rect.min.y);
+            band.1 = band.1.max(rect.max.y);
+        } else {
+            *band = (f32::NEG_INFINITY, f32::INFINITY);
+        }
+        if let Item::Text { map, .. } = item {
+            for seg in map.iter() {
+                let node = match seg.target {
+                    Target::Text { node, .. } => node,
+                    Target::Break { parent, index } => {
+                        let Some(&child) = doc.children(parent).get(index) else {
+                            continue;
+                        };
+                        child
+                    }
+                };
+                locations[node] = locations[node].min(i);
+            }
+        }
+    }
     Page {
         items: cx.items,
         size: vec2(right, height.max(1.0)),
         background,
+        order: edit::Index::new(doc),
+        locations,
+        bands,
     }
 }
 

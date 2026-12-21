@@ -5,21 +5,28 @@
 //! boundary before a child sorts at the child's entry, then come its text
 //! bytes. A parent's last child boundary sorts at the parent's exit. This
 //! matches the path ordering in edit::compare without allocating a path per
-//! comparison. The borrow prevents reusing the numbers after an edit.
+//! comparison. A laid-out page keeps these numbers alongside its text
+//! mappings. Edits discard both together. Standalone operations can also
+//! build a temporary index when they do not have a page.
 
 use super::{Document, NodeId, Pos, ROOT, is_leaf};
-use std::ops::Range;
+use std::{borrow::Cow, ops::Range};
 
 type Key = (usize, usize);
 
-pub(super) struct Order<'a> {
+pub(crate) struct Order<'a> {
     doc: &'a Document,
+    index: Cow<'a, Index>,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Index {
     ranks: Vec<Range<usize>>,
     leaves: Vec<NodeId>,
 }
 
-impl<'a> Order<'a> {
-    pub fn new(doc: &'a Document) -> Self {
+impl Index {
+    pub fn new(doc: &Document) -> Self {
         let mut ranks = vec![0..0; doc.nodes.len()];
         let mut leaves = Vec::new();
         let mut stack = vec![(ROOT, false)];
@@ -37,21 +44,48 @@ impl<'a> Order<'a> {
             }
             index += 1;
         }
-        Self { doc, ranks, leaves }
+        Self { ranks, leaves }
+    }
+
+    pub fn bind<'a>(&'a self, doc: &'a Document) -> Order<'a> {
+        if self.ranks.len() != doc.nodes.len() {
+            return Order::new(doc);
+        }
+        Order {
+            doc,
+            index: Cow::Borrowed(self),
+        }
+    }
+}
+
+impl<'a> Order<'a> {
+    pub fn new(doc: &'a Document) -> Self {
+        Self {
+            doc,
+            index: Cow::Owned(Index::new(doc)),
+        }
     }
 
     pub fn leaves(&self) -> impl DoubleEndedIterator<Item = NodeId> + '_ {
-        self.leaves.iter().copied()
+        self.index.leaves.iter().copied()
+    }
+
+    pub fn ordered(&self, a: Pos, b: Pos) -> (Pos, Pos) {
+        if self.key(a) <= self.key(b) {
+            (a, b)
+        } else {
+            (b, a)
+        }
     }
 
     pub fn key(&self, pos: Pos) -> Key {
-        let rank = &self.ranks[pos.node];
+        let rank = &self.index.ranks[pos.node];
         if self.doc.text(pos.node).is_some() {
             return (rank.start, pos.offset + 1);
         }
         let children = self.doc.children(pos.node);
         match children.get(pos.offset) {
-            Some(&child) => (self.ranks[child].start, 0),
+            Some(&child) => (self.index.ranks[child].start, 0),
             None => (rank.end, pos.offset - children.len()),
         }
     }
@@ -59,7 +93,7 @@ impl<'a> Order<'a> {
     /// Text itself, or the two parent boundaries around an element. The
     /// event after an exit is the next sibling's entry or its parent's exit.
     pub fn span(&self, node: NodeId) -> Range<Key> {
-        let rank = &self.ranks[node];
+        let rank = &self.index.ranks[node];
         if let Some(text) = self.doc.text(node) {
             (rank.start, 1)..(rank.start, text.len() + 1)
         } else {

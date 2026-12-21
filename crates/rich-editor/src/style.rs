@@ -272,9 +272,39 @@ fn defaults(tag: &str) -> &'static str {
     }
 }
 
+/// Split inline declarations only at top level. Quoted strings and data
+/// URLs may contain semicolons that must survive edits to other properties.
+pub(crate) fn declaration_items(css: &str) -> impl Iterator<Item = &str> {
+    let mut quote = None;
+    let mut escaped = false;
+    let mut depth = 0usize;
+    css.split(move |c: char| {
+        if escaped {
+            escaped = false;
+        } else if c == '\\' {
+            escaped = true;
+        } else if let Some(q) = quote {
+            if c == q {
+                quote = None;
+            }
+        } else {
+            match c {
+                '\'' | '"' => quote = Some(c),
+                '(' => depth += 1,
+                ')' => depth = depth.saturating_sub(1),
+                ';' if depth == 0 => return true,
+                _ => {}
+            }
+        }
+        false
+    })
+    .map(str::trim)
+    .filter(|item| !item.is_empty())
+}
+
 /// Declarations as `(property, value)` pairs, lower-case properties, `!important` dropped.
 pub fn declarations(css: &str) -> Vec<(String, String)> {
-    css.split(';')
+    declaration_items(css)
         .filter_map(|item| {
             let (key, value) = item.split_once(':')?;
             let key = key.trim().to_ascii_lowercase();

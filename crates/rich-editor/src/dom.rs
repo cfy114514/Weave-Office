@@ -5,7 +5,7 @@
 //! `<script>`, `<style>`, `<textarea>` and `<title>`. Writing the tree back gives equivalent
 //! HTML; a document nobody edited is saved from its original text, so its bytes never change.
 
-use std::fmt::Write as _;
+use std::{fmt::Write as _, ops::Range};
 
 pub type NodeId = usize;
 
@@ -38,6 +38,42 @@ pub struct Node {
 #[derive(Clone, Debug, PartialEq)]
 pub struct Document {
     pub nodes: Vec<Node>,
+}
+
+/// Byte ranges in the actual HTML source, indexed by text node. A run
+/// joined across malformed markup has no single range. Editing it still
+/// uses the normal whole-tree serializer.
+#[derive(Default)]
+pub(crate) struct TextRanges(Vec<Range<usize>>);
+
+impl TextRanges {
+    fn set(&mut self, node: NodeId, range: Range<usize>) {
+        if node >= self.0.len() {
+            self.0.resize(node + 1, 0..0);
+        }
+        self.0[node] = range;
+    }
+
+    pub fn get(&self, node: NodeId) -> Option<Range<usize>> {
+        self.0.get(node).filter(|r| !r.is_empty()).cloned()
+    }
+
+    /// Only offsets after this run move. Attached nodes need not occur
+    /// in arena order after e.g. a paste or a split.
+    pub fn resize(&mut self, node: NodeId, new_len: usize) {
+        let old = &mut self.0[node];
+        let end = old.end;
+        old.end = old.start + new_len;
+        let next = old.end;
+        if end != next {
+            for range in &mut self.0 {
+                if range.start >= end {
+                    range.start = range.start - end + next;
+                    range.end = range.end - end + next;
+                }
+            }
+        }
+    }
 }
 
 pub const ROOT: NodeId = 0;
@@ -203,6 +239,47 @@ impl Document {
         self.nodes[parent].children.iter().position(|&c| c == id)
     }
 
+    /// Slot of each child in its parent. Valid while edits replace one
+    /// child with one other child, so no sibling changes position.
+    pub(crate) fn child_slots(&self) -> Vec<usize> {
+        let mut slots = vec![0; self.nodes.len()];
+        for node in &self.nodes {
+            for (i, &child) in node.children.iter().enumerate() {
+                slots[child] = i;
+            }
+        }
+        slots
+    }
+
+    /// Put a wrapper in a child's slot, retaining the original text node
+    /// and the selections that point into it.
+    pub(crate) fn wrap_at(&mut self, child: NodeId, slot: usize, kind: Kind) {
+        let Some(parent) = self.nodes[child].parent else {
+            return;
+        };
+        debug_assert_eq!(self.nodes[parent].children[slot], child);
+        let wrapper = self.create(kind);
+        self.nodes[wrapper].children.push(child);
+        self.nodes[wrapper].parent = Some(parent);
+        self.nodes[child].parent = Some(wrapper);
+        self.nodes[parent].children[slot] = wrapper;
+    }
+
+    /// Replace a wrapper by its only child, again without shifting siblings.
+    pub(crate) fn unwrap_at(&mut self, wrapper: NodeId, slot: usize) {
+        let Some(parent) = self.nodes[wrapper].parent else {
+            return;
+        };
+        let &[child] = self.children(wrapper) else {
+            return;
+        };
+        debug_assert_eq!(self.nodes[parent].children[slot], wrapper);
+        self.nodes[parent].children[slot] = child;
+        self.nodes[child].parent = Some(parent);
+        self.nodes[wrapper].parent = None;
+        self.nodes[wrapper].children.clear();
+    }
+
     /// Child indices from the root to `id`.
     pub fn path(&self, id: NodeId) -> Vec<usize> {
         let mut path = Vec::new();
@@ -292,9 +369,20 @@ impl Document {
 
     /// Copy the subtree at `id` of `other` into this arena, detached.
     pub fn import(&mut self, other: &Document, id: NodeId) -> NodeId {
+        self.import_with(other, id, &mut |_, _| {})
+    }
+
+    /// Translate selected node IDs while copying a subtree into a new arena.
+    pub(crate) fn import_with(
+        &mut self,
+        other: &Document,
+        id: NodeId,
+        visit: &mut impl FnMut(NodeId, NodeId),
+    ) -> NodeId {
         let new = self.create(other.nodes[id].kind.clone());
+        visit(id, new);
         for &child in &other.nodes[id].children {
-            let copy = self.import(other, child);
+            let copy = self.import_with(other, child, visit);
             self.nodes[copy].parent = Some(new);
             self.nodes[new].children.push(copy);
         }
@@ -356,34 +444,55 @@ impl Document {
     }
 
     pub fn parse(source: &str) -> Self {
-        Parser::new(source).run()
+        Parser::new(source).run(None)
+    }
+
+    pub(crate) fn parse_indexed(source: &str, ranges: &mut TextRanges) -> Self {
+        ranges.0.clear();
+        Parser::new(source).run(Some(ranges))
     }
 
     /// HTML for the whole tree.
     pub fn serialize(&self) -> String {
+        self.serialize_node(ROOT)
+    }
+
+    /// Count live nodes in the serialization walk so the design view can
+    /// discard an arena full of detached subtrees without a second traversal.
+    pub(crate) fn serialize_indexed(&self, ranges: &mut TextRanges) -> (String, usize) {
+        ranges.0.clear();
         let mut out = String::new();
-        for &child in &self.nodes[ROOT].children {
-            self.write(child, &mut out);
-        }
-        out
+        let count = self.write(ROOT, &mut out, &mut Some(ranges));
+        (out, count)
     }
 
     /// HTML for one node and its subtree.
     pub fn serialize_node(&self, id: NodeId) -> String {
         let mut out = String::new();
-        self.write(id, &mut out);
+        self.append_node(id, &mut out);
         out
     }
 
-    fn write(&self, id: NodeId, out: &mut String) {
+    pub(crate) fn append_node(&self, id: NodeId, out: &mut String) {
+        self.write(id, out, &mut None);
+    }
+
+    fn write(&self, id: NodeId, out: &mut String, ranges: &mut Option<&mut TextRanges>) -> usize {
+        let mut live = 1;
         let node = &self.nodes[id];
         match &node.kind {
             Kind::Root => {
                 for &child in &node.children {
-                    self.write(child, out);
+                    live += self.write(child, out, ranges);
                 }
             }
-            Kind::Text(text) => escape_text(text, out),
+            Kind::Text(text) => {
+                let start = out.len();
+                escape_text(text, out);
+                if let Some(ranges) = ranges {
+                    ranges.set(id, start..out.len());
+                }
+            }
             Kind::Raw(text) => out.push_str(text),
             Kind::Comment(text) => {
                 let _ = write!(out, "<!--{text}-->");
@@ -403,14 +512,15 @@ impl Document {
                 }
                 out.push('>');
                 if is_void(name) {
-                    return;
+                    return live;
                 }
                 for &child in &node.children {
-                    self.write(child, out);
+                    live += self.write(child, out, ranges);
                 }
                 let _ = write!(out, "</{name}>");
             }
         }
+        live
     }
 }
 
@@ -546,10 +656,13 @@ struct Parser<'a> {
 
 impl<'a> Parser<'a> {
     fn new(source: &'a str) -> Self {
-        let source = source.strip_prefix('\u{feff}').unwrap_or(source);
         Self {
             source,
-            at: 0,
+            at: if source.starts_with('\u{feff}') {
+                '\u{feff}'.len_utf8()
+            } else {
+                0
+            },
             doc: Document::new(),
             stack: Vec::new(),
         }
@@ -563,7 +676,7 @@ impl<'a> Parser<'a> {
         &self.source[self.at..]
     }
 
-    fn run(mut self) -> Document {
+    fn run(mut self, mut ranges: Option<&mut TextRanges>) -> Document {
         while self.at < self.source.len() {
             let rest = self.rest();
             if let Some(after) = rest.strip_prefix("<!--") {
@@ -614,22 +727,26 @@ impl<'a> Parser<'a> {
                     search = at + 1;
                 }
                 let text = decode_entities(&rest[..end]);
+                let start = self.at;
                 self.at += end;
-                self.text(text);
+                let (node, merged) = self.text(text);
+                if let Some(ranges) = ranges.as_mut() {
+                    ranges.set(node, if merged { 0..0 } else { start..self.at });
+                }
             }
         }
         self.doc
     }
 
-    fn text(&mut self, text: String) {
+    fn text(&mut self, text: String) -> (NodeId, bool) {
         let parent = self.parent();
         if let Some(&last) = self.doc.nodes[parent].children.last()
             && let Kind::Text(previous) = &mut self.doc.nodes[last].kind
         {
             previous.push_str(&text);
-            return;
+            return (last, true);
         }
-        self.doc.push(parent, Kind::Text(text));
+        (self.doc.push(parent, Kind::Text(text)), false)
     }
 
     fn start_tag(&mut self) {

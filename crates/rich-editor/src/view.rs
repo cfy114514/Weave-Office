@@ -17,6 +17,10 @@ pub struct Cache {
     /// Revision parsed from source (or serialized after a design edit).
     pub(crate) generation: u64,
     pub(crate) doc: Option<Document>,
+    pub(crate) ranges: crate::dom::TextRanges,
+    /// Content changed in one run. Never use stale hit testing or
+    /// selection geometry before the next ensure_page.
+    reflow: Option<(usize, f32, Page)>,
     pub(crate) has_scripts: bool,
     pub(crate) selection: Option<crate::Selection>,
     /// The input time of the current frame, for grouping typing into undo steps.
@@ -41,6 +45,47 @@ pub struct Cache {
     pub(crate) refocus: bool,
     /// Scroll the caret into view after the next layout.
     reveal: bool,
+}
+
+impl Cache {
+    pub(crate) fn invalidate_run(&mut self, node: usize) {
+        if let Some((width, page)) = self.page.take() {
+            self.reflow = Some((node, width, page));
+        } else if self.reflow.as_ref().is_some_and(|(id, _, _)| *id != node) {
+            self.invalidate_page();
+        }
+    }
+
+    pub(crate) fn invalidate_page(&mut self) {
+        if let Some((_, page)) = self.page.take() {
+            release_page(page);
+        }
+        if let Some((_, _, page)) = self.reflow.take() {
+            release_page(page);
+        }
+    }
+}
+
+/// Dropping thousands of glyph buffers can itself block multiple frames.
+/// At most one large obsolete page is released off-thread, with no backlog.
+/// On a busy worker or if spawning fails, release on the current thread.
+fn release_page(page: Page) {
+    #[cfg(not(target_arch = "wasm32"))]
+    if page.items.len() >= 4096 {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static BUSY: AtomicBool = AtomicBool::new(false);
+        if !BUSY.swap(true, Ordering::AcqRel) {
+            let worker = std::thread::Builder::new()
+                .name("weave-release-layout".into())
+                .spawn(move || {
+                    drop(page);
+                    BUSY.store(false, Ordering::Release);
+                });
+            if worker.is_err() {
+                BUSY.store(false, Ordering::Release);
+            }
+        }
+    }
 }
 
 pub fn show(app: &mut RichApp, ui: &mut Ui) {
@@ -123,30 +168,47 @@ fn ensure_page(app: &mut RichApp, ctx: &egui::Context, width: f32) {
     let probe = ctx.fonts_mut(|fonts| {
         fonts.layout_no_wrap("0".into(), egui::FontId::proportional(14.0), Color32::BLACK)
     });
+    let same_fonts = app
+        .cache
+        .font_probe
+        .as_ref()
+        .is_some_and(|previous| std::sync::Arc::ptr_eq(previous, &probe));
     if let Some((w, _)) = &app.cache.page
         && *w == width
-        && app
-            .cache
-            .font_probe
-            .as_ref()
-            .is_some_and(|previous| std::sync::Arc::ptr_eq(previous, &probe))
+        && same_fonts
     {
         return;
     }
     if let Some(doc) = &app.cache.doc {
         let families = families(ctx);
-        let page = layout::layout(doc, width, ctx, &families, &mut app.images);
+        let styles = app
+            .cache
+            .styles
+            .get_or_insert_with(|| crate::style::compute_all(doc));
+        if let Some((node, w, mut page)) = app.cache.reflow.take() {
+            if same_fonts
+                && width == w
+                && let Some((old, new)) =
+                    page.refresh_text(node, doc, styles, ctx, &families, width)
+            {
+                app.cache.characters = app.cache.characters.saturating_sub(old) + new;
+                app.cache.page = Some((width, page));
+                return;
+            }
+            release_page(page);
+        }
+        if let Some((_, page)) = app.cache.page.take() {
+            release_page(page);
+        }
+        let page = layout::layout_styled(doc, width, ctx, &families, &mut app.images, styles);
         app.images.finish_layout();
         app.cache.characters = page
             .items
             .iter()
             .map(|item| match item {
-                Item::Text { galley, map, .. } if !map.is_empty() => galley
-                    .job
-                    .text
-                    .chars()
-                    .filter(|c| !c.is_whitespace())
-                    .count(),
+                Item::Text { galley, map, .. } if !map.is_empty() => {
+                    layout::character_count(galley)
+                }
                 _ => 0,
             })
             .sum();
@@ -261,7 +323,8 @@ fn canvas(app: &mut RichApp, ui: &mut Ui) {
             );
             painter.rect_filled(sheet, 2.0, page.background.unwrap_or(Color32::WHITE));
             let visible = ui.clip_rect();
-            for item in &page.items {
+            for index in page.candidates(visible.translate(-origin.to_vec2())) {
+                let item = &page.items[index];
                 let moved = item.rect().translate(origin.to_vec2());
                 if !moved.intersects(visible) && moved.is_finite() {
                     continue;
@@ -724,6 +787,126 @@ fn paint_border(painter: &egui::Painter, rect: Rect, border: &[Border; 4], radiu
             ));
         } else {
             painter.rect_filled(strip, 0.0, side.color);
+        }
+    }
+}
+
+#[cfg(test)]
+mod reflow_tests {
+    use super::*;
+    use std::sync::Arc;
+
+    fn draw(app: &mut RichApp, ctx: &egui::Context, width: f32) {
+        app.sync_document();
+        ctx.run_ui(Default::default(), |ui| {
+            ensure_page(app, ui.ctx(), width);
+            let page = &app.cache.page.as_ref().unwrap().1;
+            let doc = app.cache.doc.as_ref().unwrap();
+            let full = layout::layout(doc, width, ui.ctx(), &families(ui.ctx()), &mut ());
+            assert_eq!(full.size, page.size);
+            assert_eq!(full.locations, page.locations);
+            assert_eq!(full.items.len(), page.items.len());
+            let mut characters = 0;
+            for (item, rebuilt) in page.items.iter().zip(&full.items) {
+                assert_eq!(item.rect(), rebuilt.rect());
+                match (item, rebuilt) {
+                    (
+                        Item::Text { galley, map, .. },
+                        Item::Text {
+                            galley: fresh,
+                            map: segs,
+                            ..
+                        },
+                    ) => {
+                        assert_eq!(map, segs);
+                        assert_eq!(galley.job, fresh.job);
+                        if !map.is_empty() {
+                            characters += layout::character_count(galley);
+                        }
+                    }
+                    (Item::Box { .. }, Item::Box { .. })
+                    | (Item::Image { .. }, Item::Image { .. }) => {}
+                    _ => panic!("unexpected item kind"),
+                }
+            }
+            assert_eq!(app.cache.characters, characters);
+        })
+        .drop_without_applying_deltas();
+    }
+
+    fn target(app: &mut RichApp, s: &str) {
+        let doc = app.document();
+        let node = (0..doc.nodes.len())
+            .find(|&i| doc.text(i) == Some(s))
+            .unwrap();
+        let offset = s.chars().next().unwrap().len_utf8();
+        app.set_selection(Some(Selection::caret(Pos::new(node, offset))));
+    }
+
+    fn last_run(app: &RichApp) -> Arc<[layout::Seg]> {
+        let page = &app.cache.page.as_ref().unwrap().1;
+        page.items
+            .iter()
+            .rev()
+            .find_map(|item| match item {
+                Item::Text { map, .. } => Some(map.clone()),
+                _ => None,
+            })
+            .unwrap()
+    }
+
+    #[test]
+    fn typing_keeps_unchanged_paragraphs_but_rebuilds_on_wrap_resize_and_font_change() {
+        let mut app = RichApp::from_bytes(
+            "edit.html",
+            "<html><body><p>text <b>中文</b> <a href='a'>go</a></p><p>last</p></body></html>"
+                .as_bytes(),
+        )
+        .unwrap();
+        let ctx = egui::Context::default();
+        draw(&mut app, &ctx, PHONE_WIDTH);
+        let first = last_run(&app);
+        target(&mut app, "中文");
+        app.type_text("好");
+        app.type_text("🙂");
+        assert!(app.cache.page.is_none());
+        draw(&mut app, &ctx, PHONE_WIDTH);
+        assert!(Arc::ptr_eq(&first, &last_run(&app)));
+        app.delete(false);
+        draw(&mut app, &ctx, PHONE_WIDTH);
+        assert!(Arc::ptr_eq(&first, &last_run(&app)));
+        app.type_text(&"line ".repeat(65));
+        draw(&mut app, &ctx, PHONE_WIDTH);
+        let wrapped = last_run(&app);
+        assert!(!Arc::ptr_eq(&first, &wrapped));
+        app.type_text("x");
+        draw(&mut app, &ctx, 200.0);
+        let narrow = last_run(&app);
+        assert!(!Arc::ptr_eq(&wrapped, &narrow));
+        app.type_text("y");
+        draw(&mut app, &egui::Context::default(), 200.0);
+        assert!(!Arc::ptr_eq(&narrow, &last_run(&app)));
+    }
+
+    #[test]
+    fn separate_runs_and_nested_layout_match_a_full_rebuild() {
+        for html in [
+            "<p>ab<br>cd</p><p>last</p>",
+            "<div style='display:flex'><p>ab</p><p>cd</p></div><p>last</p>",
+            "<table><tr><td>ab</td><td>cd</td></tr></table><p>last</p>",
+            "<p>ab<img src='local.png'>cd</p><p>last</p>",
+        ] {
+            let mut app = RichApp::from_bytes("edit.html", html.as_bytes()).unwrap();
+            let ctx = egui::Context::default();
+            draw(&mut app, &ctx, PHONE_WIDTH);
+            target(&mut app, "ab");
+            app.type_text("xyz");
+            draw(&mut app, &ctx, PHONE_WIDTH);
+            target(&mut app, "cd");
+            app.type_text("!");
+            target(&mut app, "last");
+            app.delete(true);
+            draw(&mut app, &ctx, PHONE_WIDTH);
         }
     }
 }
