@@ -21,10 +21,12 @@ ad-hoc signature and create a DOCX. The Linux jobs extract the archive, create a
 and check graphical startup under a virtual display. Each Linux and macOS build runs on
 the corresponding CPU architecture.
 
-Before packaging Windows x64, the build also runs the desktop save tests,
+Before packaging Windows x64, the build runs selected library tests,
 `host_integration` and `hosted_views` in release mode on Windows. They include a
 Windows sharing violation test covering all seven editors, conflict and retry
-checks, and rendering with accessibility enabled in an in-memory egui context.
+checks, recovery, tab search and in-memory egui rendering with accessibility enabled.
+The text tests exercise rapid typing, mixed line endings and closing a document
+in the same frame as the last edit.
 For local Windows x64 builds, pass `--test-host` to `scripts/build-windows-app.py`.
 
 For Windows x64 the installer and ZIP use the same executable and licenses.
@@ -35,8 +37,8 @@ launch `weave-office.exe`. It uses the same per-user settings as the installed a
 Each platform runs [the same file checks](../scripts/smoke-release.py) against
 the installed, mounted or extracted executable. These check redirected UTF-8 JSON,
 spreadsheet cell coordinates in the saved XML, sparse data up to XFD1048576,
-failed batches, UTF-16 text edits,
-paragraph styles, presentation XML, PDF creation and failed export rollback.
+failed batches, UTF-16 text edits, paragraph styles, presentation XML, PDF
+creation and failed export rollback.
 Run them locally with `python3 scripts/smoke-release.py PATH_TO_WEAVE_OFFICE`.
 
 To prepare a release, create a draft named `v<version>` with its target set
@@ -65,12 +67,12 @@ links to system libraries, so check glibc compatibility before distributing to o
 
 ## Local macOS and Windows installers
 
-These local instructions cover two macOS disk images (`arm64`, `x64`) and three Windows NSIS
-installers (`x64`, `arm64`, `x86`). All builds use the root Cargo version and the same
+These local instructions cover two macOS disk images (`arm64`, `x64`), the Windows x64 ZIP
+and three Windows NSIS installers (`x64`, `arm64`, `x86`). All builds use the root Cargo version and the same
 locked dependencies, pinned fonts, translations and bundled attribution.
 
-On the Mac, prepare the inputs below, install both Rust targets, and prefetch the
-target-specific dependencies before invoking the offline bundle builder:
+On the Mac, use Python 3.11 or newer. Prepare the inputs below, install both Rust
+targets and prefetch the target-specific dependencies before invoking the offline bundle builder.
 
 ```sh
 export WEAVE_DEV_VOLUME=/Volumes/MyDrive
@@ -78,8 +80,12 @@ rustup target add aarch64-apple-darwin x86_64-apple-darwin
 cargo fetch --locked --target aarch64-apple-darwin --target x86_64-apple-darwin
 python3 scripts/build-macos-app.py --target aarch64-apple-darwin --output "$WEAVE_DEV_VOLUME/DevCache/WeaveOffice/packages/arm64/Weave Office.app"
 python3 scripts/build-macos-app.py --target x86_64-apple-darwin --output "$WEAVE_DEV_VOLUME/DevCache/WeaveOffice/packages/x64/Weave Office.app"
-python3 scripts/package-macos-dmg.py --app "$WEAVE_DEV_VOLUME/DevCache/WeaveOffice/packages/arm64/Weave Office.app" --output "$WEAVE_DEV_VOLUME/DevCache/WeaveOffice/packages/WeaveOffice-0.1.4-macos-arm64.dmg"
-python3 scripts/package-macos-dmg.py --app "$WEAVE_DEV_VOLUME/DevCache/WeaveOffice/packages/x64/Weave Office.app" --output "$WEAVE_DEV_VOLUME/DevCache/WeaveOffice/packages/WeaveOffice-0.1.4-macos-x64.dmg"
+version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["package"]["version"])')
+packages="$WEAVE_DEV_VOLUME/DevCache/WeaveOffice/packages"
+for arch in arm64 x64; do
+  python3 scripts/package-macos-dmg.py --app "$packages/$arch/Weave Office.app" \
+    --output "$packages/WeaveOffice-$version-macos-$arch.dmg"
+done
 ```
 
 Windows builds run on the local Linux builder through the SSH alias `jamdebian`,

@@ -35,7 +35,7 @@
 > [!NOTE]
 > Weave Office is under active development and is not yet a day-to-day replacement for a mature office suite. Fidelity on complex documents, input methods and some advanced workflows are still being polished. See the [acceptance log](docs/acceptance.md) (Chinese) for current status and known issues.
 
-The [latest release](https://github.com/cfy114514/Weave-Office/releases/latest) includes desktop packages, system requirements and SHA-256 checksums. On most Intel or AMD Windows PCs, choose the **Windows x64** installer. Windows installers are unsigned. The macOS apps use ad-hoc signatures and have not been notarized by Apple.
+The [latest release](https://github.com/cfy114514/Weave-Office/releases/latest) includes desktop packages, system requirements and SHA-256 checksums. On most Intel or AMD Windows PCs, choose the **Windows x64** installer. You can also extract the Windows x64 ZIP and launch `weave-office.exe` without installation. Windows builds are unsigned. The macOS apps use ad-hoc signatures and have not been notarized by Apple.
 
 ## Why Weave Office
 
@@ -44,6 +44,7 @@ Two things set it apart: it is **all-in-one**, and it is **AI-friendly**.
 Most of us bounce between a word processor, a spreadsheet, a slide tool, a PDF reader, a Markdown notes app and a code editor every day, each with its own window, menus, settings and save logic. Weave Office puts them into **one real application**:
 
 - **One row of file tabs.** A contract, a quote, a pitch deck, a PDF invoice, your notes and a config file sit side by side, and you can open several of the same kind. Switch away and back, and the caret, selection, scroll position, zoom, undo history and unsaved changes are all still there.
+- **Search open tabs** with `Ctrl+Shift+O` on Windows or Linux and `⇧⌘O` on macOS. Type part of a filename or folder, then use ↑, ↓ and Enter to switch. Esc returns to your edit. The search includes unsaved tabs and only looks through open documents.
 - **One set of shared systems.** New, open, save, save as, close, quit, recent files, autosave, printing and dialogs are handled by one host, not by four apps each doing it their own way.
 - **AI can call it directly.** The app binary is also a command line. An AI agent can read, change and export documents by path without opening a window, and gets JSON back (see [Command line](#command-line-for-ai-agents-and-scripts)).
 - **One shared foundation.** Fonts, text shaping, rasterization, PDF output and metafile parsing exist once, so the download is smaller and the editors behave consistently.
@@ -75,7 +76,7 @@ All four run in a single process and share one host:
 
 - **Unified ribbon:** the host draws the ribbon's tab row for every editor; each editor draws only its own commands, so switching file types feels the same.
 - **Unified fonts:** open fonts ship once and system fonts are scanned once; all editors share one set of UI fonts, so switching tabs no longer reloads fonts.
-- **Autosave and crash recovery:** the host periodically writes unsaved changes to a recovery folder; after an unexpected quit, relaunch and get them back.
+- **Recover individual drafts** after an unexpected quit. Select files by name and original folder. Unchecked copies stay available on the next launch. Deleting recovery copies requires confirmation. If the recovery folder is unavailable or a write fails, a message at the bottom of the window reminds you to save manually.
 - **Unified files and dialogs:** open, save and folder pickers use the native OS panels; confirmations, errors, settings and printing are Weave's own. While a dialog is open, tabs can't be switched or closed by accident, and files opened from outside wait in a queue.
 - **Split view:** show open documents side by side, one above another, or in nested panes within one window; drag the divider to resize. Use the Split menu next to the tab bar, the tab's right-click menu (Open to the Right / Open Below), or ⌘⌥→ / ⌘⌥↓ (Ctrl+Alt on Windows and Linux); ⌘⌥W closes the focused pane without closing its document.
 - **Native on macOS:** real traffic-light window buttons, rounded corners and shadow, with file tabs placed in the title bar; app menu, shortcuts, opening from Finder and the system quit flow are wired in.
@@ -94,13 +95,14 @@ All four run in a single process and share one host:
 
 - **Syntax highlighting:** Rust, JavaScript, TypeScript, Python, Go, C/C++, C#, Java, Kotlin, Swift, PHP, Ruby, Lua, Shell, PowerShell, SQL, Dockerfile, Makefile, JSON, YAML, TOML, INI, HTML, CSS and more.
 - **Editing tools:** line numbers, find and replace, search in folder, go to line, line commands (move, duplicate, delete, join), sort, de-duplicate, change case, trim trailing whitespace, convert indentation, and **JSON formatting**.
-- **Keeps your encoding:** files are written back in their original encoding (including GBK, UTF-16 and BOMs) and line endings; a file you didn't change is saved byte for byte. Files with an unknown extension but text content open as plain text.
+- **Text encoding and line endings** stay intact on save, including detected GBK, UTF-16 and byte order marks. When you insert or delete a block of lines, unchanged lines before and after it keep their original LF, CRLF or CR endings. Use the status bar to convert them to a single style. Files with an unknown extension but text content open as plain text.
 
 ### Rich-text editor (in development)
 
 A WYSIWYG HTML editor for laying out articles, in the spirit of WeChat article editors such as 135 Editor:
 
 - **Open any HTML file** and switch between the **design view** (the laid-out page) and the **source view** (highlighted HTML). Both always agree.
+- Typing and Backspace reuse the rest of the page when a simple paragraph keeps its height. Copying within one paragraph only processes that paragraph. Clearing formatting keeps link targets and custom attributes.
 - **Edit in the design view:** click to place the caret, drag or Shift-click to select, double-click for a word, triple-click for a paragraph, with input-method support. Copy carries HTML and plain text; paste keeps inline styles and drops scripts.
 - **Home tab:** paragraph style, size, bold, italic, underline, strikethrough, text and highlight colors, clear formatting, alignment, line spacing and first-line indent.
 - **Faithful:** unknown tags, comments, `<head>`, `<script>` and `<style>` are kept as is; an untouched file is written back unchanged; undo, saving and the source view all work on the same text.
@@ -114,6 +116,7 @@ A WYSIWYG HTML editor for laying out articles, in the spirit of WeChat article e
 ```sh
 weave-office create quote.xlsx
 weave-office set quote.xlsx /Sheet1/B2 value=1280
+weave-office view quote.xlsx cells --json
 weave-office add contract.docx /body --type paragraph text="Both parties agree…"
 weave-office view pitch.pptx outline
 weave-office export contract.docx contract.pdf
@@ -123,7 +126,9 @@ weave-office help agent      # prints the full guide written for AI agents
 - Verbs: `create` `info` `view` `get` `set` `add` `remove` `commands` `run` `batch` `export` `help`.
 - Address content by path: `/body/p[3]`, `/Sheet1/A1:C10`, `/slide[2]/shape[1]`, `/page[4]`.
 - `--json` returns one envelope, `{"ok":…,"data"|"error":…}`; errors carry a code, a suggested fix and the closest matching commands.
-- `batch` writes only if every step succeeds. Saves go to a temporary file that is then renamed over the original, so a file is either the complete new version or untouched.
+- Read distant populated cells with `view quote.xlsx cells --json`. When writing a matrix with `'values:=[[1,2],[3,4]]'`, a single address is the origin and an explicit range bounds the write.
+- Preserve leading zeros in XLSX with `text=00123`. For a matrix, add `literal=true` to keep JSON strings as text, even when they start with `=`. Quote long identifiers as strings.
+- `batch` writes only after every step succeeds. Both the desktop app and the CLI check the destination again just before replacing it. If another program changed the file, the desktop app keeps your edits so you can save a separate copy.
 
 Full reference: [docs/cli.md](docs/cli.md) (Chinese); the agent guide is [crates/cli/AGENT.md](crates/cli/AGENT.md).
 
@@ -173,6 +178,7 @@ tests/                Host regression tests
 Most project docs are currently in Chinese.
 
 - [Product goals and plan](PLAN.md)
+- [v0.1.5 review, reproduction steps and fixes (Chinese)](docs/review-v0.1.5.md)
 - [Text and HTML editor performance benchmarks](docs/performance.md)
 - [Acceptance log](docs/acceptance.md): automated tests, hands-on checks and remaining work
 - [Command line](docs/cli.md) · [PDF capabilities](docs/pdf-capabilities.md) · [Fonts](docs/fonts.md) · [UI languages](docs/i18n.md)
