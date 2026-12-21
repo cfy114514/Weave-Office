@@ -364,10 +364,10 @@ impl PdfCraftApp {
         if !self.process_pending_edits() {
             return Err("The PDF field rejected its value; correct it before continuing".into());
         }
-        if let Some((_, id)) = self.active_ids() {
-            if !self.commit_typing_in(id) {
-                return Err("The PDF has an unfinished edit that could not be committed".into());
-            }
+        if let Some((_, id)) = self.active_ids()
+            && !self.commit_typing_in(id)
+        {
+            return Err("The PDF has an unfinished edit that could not be committed".into());
         }
         Ok(())
     }
@@ -428,6 +428,93 @@ impl PdfCraftApp {
         egui::Popup::close_all(ctx);
         Ok(())
     }
+}
+
+/// Compact navigation shares the hosted Office ribbon's text-and-underline treatment.
+/// The hosted editor's tab row: (id, label). Comments and Pages open a tool rather than a mode.
+const HOSTED_TABS: [(&str, &str); 4] = [("read", "Read"), ("edit", "Edit"), ("comments", "Add comments"), ("pages", "Organize pages")];
+
+impl PdfCraftApp {
+    fn hosted_tab_open(&self, id: &str) -> bool {
+        match id {
+            "read" => self.mode == Mode::Read && !self.left_open,
+            "edit" => self.mode == Mode::Edit,
+            _ => false,
+        }
+    }
+
+    fn open_hosted_tab(&mut self, id: &str) {
+        match id {
+            "read" => {
+                self.select_mode(Mode::Read);
+                self.left_open = false;
+            }
+            "edit" => self.select_mode(Mode::Edit),
+            "comments" => {
+                self.enter_mode(Mode::AllTools);
+                self.select_tool("comment");
+                self.choose_right_panel(Some(RightPanel::Comments));
+            }
+            "pages" => {
+                self.enter_mode(Mode::AllTools);
+                self.select_tool("organize");
+            }
+            _ => {}
+        }
+    }
+}
+
+#[cfg(feature = "host-ribbon")]
+impl weave_ribbon::HostedRibbon for PdfCraftApp {
+    fn ribbon_tabs(&self, _: &egui::Context) -> weave_ribbon::Tabs {
+        // Combining files is a page of its own, without the switcher.
+        if self.combine_showing() {
+            return weave_ribbon::Tabs::default();
+        }
+        weave_ribbon::Tabs {
+            tabs: HOSTED_TABS.iter().map(|(id, label)| weave_ribbon::Tab::new(*id, tl!(label))).collect(),
+            active: HOSTED_TABS.iter().find(|(id, _)| self.hosted_tab_open(id)).map(|(id, _)| (*id).to_owned()),
+        }
+    }
+
+    fn ribbon_event(&mut self, event: weave_ribbon::Event) {
+        let (weave_ribbon::Event::Clicked(id) | weave_ribbon::Event::DoubleClicked(id)) = event;
+        if !self.combine_showing() {
+            self.open_hosted_tab(&id);
+        }
+    }
+
+    fn undo_redo(&self) -> (bool, bool) {
+        self.active
+            .and_then(|i| self.views.get(i))
+            .and_then(|view| self.session.get(view.id))
+            .map(|doc| (doc.can_undo().is_some(), doc.can_redo().is_some()))
+            .unwrap_or((false, false))
+    }
+
+    fn ribbon_tab_rects(&mut self, _: Vec<(String, egui::Rect)>) {
+        self.host_tabs = true;
+    }
+}
+
+fn hosted_mode_tab(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
+    let font = egui::FontId::proportional(13.0);
+    let width = ui.painter().layout_no_wrap(label.to_owned(), font.clone(), ui.visuals().text_color()).size().x;
+    let (rect, response) = ui.allocate_exact_size(egui::vec2(width + 22.0, 28.0), egui::Sense::click());
+    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), active, label));
+    if response.hovered() {
+        ui.painter().rect_filled(rect.shrink2(egui::vec2(1.0, 3.0)), 3, ui.visuals().widgets.hovered.weak_bg_fill);
+    }
+    let accent = if ui.visuals().dark_mode { egui::Color32::from_rgb(238, 155, 156) } else { egui::Color32::from_rgb(191, 65, 69) };
+    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, label, font, if active { accent } else { ui.visuals().text_color() });
+    if active {
+        ui.painter().rect_filled(
+            egui::Rect::from_min_max(rect.left_bottom() + egui::vec2(10.0, -2.0), rect.right_bottom() - egui::vec2(10.0, 0.0)),
+            1,
+            accent,
+        );
+    }
+    response
 }
 
 #[cfg(test)]
@@ -686,91 +773,4 @@ mod tests {
         assert!(!reopened.hosted_dirty());
         std::fs::remove_file(path).unwrap();
     }
-}
-
-/// Compact navigation shares the hosted Office ribbon's text-and-underline treatment.
-/// The hosted editor's tab row: (id, label). Comments and Pages open a tool rather than a mode.
-const HOSTED_TABS: [(&str, &str); 4] = [("read", "Read"), ("edit", "Edit"), ("comments", "Add comments"), ("pages", "Organize pages")];
-
-impl PdfCraftApp {
-    fn hosted_tab_open(&self, id: &str) -> bool {
-        match id {
-            "read" => self.mode == Mode::Read && !self.left_open,
-            "edit" => self.mode == Mode::Edit,
-            _ => false,
-        }
-    }
-
-    fn open_hosted_tab(&mut self, id: &str) {
-        match id {
-            "read" => {
-                self.select_mode(Mode::Read);
-                self.left_open = false;
-            }
-            "edit" => self.select_mode(Mode::Edit),
-            "comments" => {
-                self.enter_mode(Mode::AllTools);
-                self.select_tool("comment");
-                self.choose_right_panel(Some(RightPanel::Comments));
-            }
-            "pages" => {
-                self.enter_mode(Mode::AllTools);
-                self.select_tool("organize");
-            }
-            _ => {}
-        }
-    }
-}
-
-#[cfg(feature = "host-ribbon")]
-impl weave_ribbon::HostedRibbon for PdfCraftApp {
-    fn ribbon_tabs(&self, _: &egui::Context) -> weave_ribbon::Tabs {
-        // Combining files is a page of its own, without the switcher.
-        if self.combine_showing() {
-            return weave_ribbon::Tabs::default();
-        }
-        weave_ribbon::Tabs {
-            tabs: HOSTED_TABS.iter().map(|(id, label)| weave_ribbon::Tab::new(*id, tl!(label))).collect(),
-            active: HOSTED_TABS.iter().find(|(id, _)| self.hosted_tab_open(id)).map(|(id, _)| (*id).to_owned()),
-        }
-    }
-
-    fn ribbon_event(&mut self, event: weave_ribbon::Event) {
-        let (weave_ribbon::Event::Clicked(id) | weave_ribbon::Event::DoubleClicked(id)) = event;
-        if !self.combine_showing() {
-            self.open_hosted_tab(&id);
-        }
-    }
-
-    fn undo_redo(&self) -> (bool, bool) {
-        self.active
-            .and_then(|i| self.views.get(i))
-            .and_then(|view| self.session.get(view.id))
-            .map(|doc| (doc.can_undo().is_some(), doc.can_redo().is_some()))
-            .unwrap_or((false, false))
-    }
-
-    fn ribbon_tab_rects(&mut self, _: Vec<(String, egui::Rect)>) {
-        self.host_tabs = true;
-    }
-}
-
-fn hosted_mode_tab(ui: &mut egui::Ui, label: &str, active: bool) -> egui::Response {
-    let font = egui::FontId::proportional(13.0);
-    let width = ui.painter().layout_no_wrap(label.to_owned(), font.clone(), ui.visuals().text_color()).size().x;
-    let (rect, response) = ui.allocate_exact_size(egui::vec2(width + 22.0, 28.0), egui::Sense::click());
-    response.widget_info(|| egui::WidgetInfo::selected(egui::Role::Button, ui.is_enabled(), active, label));
-    if response.hovered() {
-        ui.painter().rect_filled(rect.shrink2(egui::vec2(1.0, 3.0)), 3, ui.visuals().widgets.hovered.weak_bg_fill);
-    }
-    let accent = if ui.visuals().dark_mode { egui::Color32::from_rgb(238, 155, 156) } else { egui::Color32::from_rgb(191, 65, 69) };
-    ui.painter().text(rect.center(), egui::Align2::CENTER_CENTER, label, font, if active { accent } else { ui.visuals().text_color() });
-    if active {
-        ui.painter().rect_filled(
-            egui::Rect::from_min_max(rect.left_bottom() + egui::vec2(10.0, -2.0), rect.right_bottom() - egui::vec2(10.0, 0.0)),
-            1,
-            accent,
-        );
-    }
-    response
 }

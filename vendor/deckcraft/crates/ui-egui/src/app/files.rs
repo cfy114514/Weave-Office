@@ -180,27 +180,19 @@ impl SlideApp {
         }
     }
 
-    /// The file name a save or export suggests: the presentation's title with `ext`.
-    fn suggested_name(&self, ext: &str) -> String {
-        let name = self.session.active().map(|d| d.title()).unwrap_or_else(|| "Presentation".into());
-        format!("{name}.{ext}")
-    }
-
     /// Exports the active presentation as `fmt`. Hosted editors hand complete in-memory
     /// files to the host; standalone desktop uses its save picker and web downloads.
     /// The presentation keeps its own file. Returns whether an export was handed over.
     pub fn export_as(&mut self, fmt: &str, extra: Value) -> bool {
-        if self.hosted {
-            if self.services.export_files.is_none() {
-                self.set_status("Export needs a host file handler.");
-                return false;
-            }
-            if let Err(e) = self.hosted_flush() {
-                self.set_status(e);
-                return false;
-            }
+        if self.hosted
+            && self.services.export_files.is_some()
+            && let Err(e) = self.hosted_flush()
+        {
+            self.set_status(e);
+            return false;
         }
-        let Some(slide) = self.session.active().map(|d| d.selection.slide) else { return false };
+        let Some(active) = self.session.active() else { return false };
+        let slide = active.selection.slide;
         let (ext, format, all) = match fmt {
             "pdf" => ("pdf", "pdf", false),
             "png" => ("png", "png", false),
@@ -216,35 +208,32 @@ impl SlideApp {
                 return false;
             }
         };
-        let suggested = self.suggested_name(ext);
+        let name = active.title();
+        let suggested = format!("{name}.{ext}");
         if self.hosted {
-            let Some(doc) = self.session.active().map(|d| d.doc.clone()) else { return false };
+            let Some(export) = self.services.export_files.as_mut() else {
+                self.set_status("Export needs a host file handler.");
+                return false;
+            };
+            let doc = &active.doc;
             let request = if matches!(format, "png" | "jpeg") {
-                let name = self.session.active().map(|d| d.title()).unwrap_or_else(|| "Presentation".into());
                 let transparent = extra.get("transparentBackground").and_then(Value::as_bool).unwrap_or(false);
-                let files = web_image_files(&doc, slide, all, &name, ext, transparent)
+                let files = web_image_files(doc, slide, all, &name, ext, transparent)
                     .into_iter()
                     .map(|(name, bytes)| HostExportFile { name, bytes })
                     .collect();
                 Ok(HostExportRequest { files, directory: all })
             } else {
                 let bytes = match format {
-                    "pdf" => deckcraft_engine::cmd::file::pdf_bytes(&doc, &extra),
-                    "gif" => deckcraft_engine::cmd::file::gif_bytes(&doc, &extra),
-                    other => deckcraft_engine::cmd::file::save_bytes(&doc, other),
+                    "pdf" => deckcraft_engine::cmd::file::pdf_bytes(doc, &extra),
+                    "gif" => deckcraft_engine::cmd::file::gif_bytes(doc, &extra),
+                    other => deckcraft_engine::cmd::file::save_bytes(doc, other),
                 };
                 bytes
-                    .map(|bytes| HostExportRequest { files: vec![HostExportFile { name: suggested.clone(), bytes }], directory: false })
+                    .map(|bytes| HostExportRequest { files: vec![HostExportFile { name: suggested, bytes }], directory: false })
                     .map_err(|e| e.to_string())
             };
-            let request = match request {
-                Ok(request) => request,
-                Err(e) => {
-                    self.set_status(e);
-                    return false;
-                }
-            };
-            return match self.services.export_files.as_mut().unwrap()(request) {
+            return match request.and_then(export) {
                 Ok(()) => {
                     self.set_status("Choose where to export…");
                     true
@@ -273,7 +262,6 @@ impl SlideApp {
         let bytes = match format {
             "png" | "jpeg" => {
                 // Every slide for "all slides", one download each, named like the desktop export (#64).
-                let name = self.session.active().map(|d| d.title()).unwrap_or_else(|| "Presentation".into());
                 let mut any = false;
                 let transparent = extra.get("transparentBackground").and_then(Value::as_bool).unwrap_or(false);
                 for (file, bytes) in web_image_files(&doc, slide, all, &name, ext, transparent) {

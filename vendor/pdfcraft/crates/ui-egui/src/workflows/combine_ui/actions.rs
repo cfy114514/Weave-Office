@@ -264,18 +264,13 @@ impl PdfCraftApp {
 
     /// Previewing and expanding files.
     fn combine_preview_action(&mut self, action: RowAction) {
-        let ids: Vec<u64> = self.combine_draft.iter().map(|f| f.id).collect();
         let tab = &mut self.combine_tab;
         match action {
-            RowAction::Preview(id) => {
-                if ids.contains(&id) {
-                    self.combine_tab.preview = Some(Preview { file: id, at: 0, page: None, pages: None });
-                }
+            RowAction::Preview(id) if self.combine_draft.iter().any(|file| file.id == id) => {
+                tab.preview = Some(Preview { file: id, at: 0, page: None, pages: None });
             }
-            RowAction::PreviewAt(id, at) => {
-                if ids.contains(&id) {
-                    self.combine_tab.preview = Some(Preview { file: id, at, page: None, pages: None });
-                }
+            RowAction::PreviewAt(id, at) if self.combine_draft.iter().any(|file| file.id == id) => {
+                tab.preview = Some(Preview { file: id, at, page: None, pages: None });
             }
             RowAction::Expand(id, on) => {
                 if on {
@@ -298,20 +293,26 @@ impl PdfCraftApp {
             RowAction::PreviewSelected => {
                 // The file the keyboard is on, or the first selected; with pages selected, the
                 // page card that has the keyboard, or the first selected page.
-                let first_page = tab.selected_pages.iter().min_by_key(|(id, nth)| (ids.iter().position(|x| x == id), *nth)).copied();
-                let page = tab.card_focus_at.filter(|p| tab.selected_pages.contains(p)).or(first_page);
+                // Respect the current file order. The set is sorted by (file, page),
+                // so one range lookup per file finds the first selected page in it.
+                let page = tab.card_focus_at.filter(|p| tab.selected_pages.contains(p)).or_else(|| {
+                    if tab.selected_pages.is_empty() {
+                        return None;
+                    }
+                    self.combine_draft.iter().find_map(|f| tab.selected_pages.range((f.id, 0)..=(f.id, usize::MAX)).next().copied())
+                });
                 let id = tab
                     .cursor
                     .filter(|c| tab.selected.contains(c))
-                    .or_else(|| ids.iter().copied().find(|id| tab.selected.contains(id)))
+                    .or_else(|| self.combine_draft.iter().map(|f| f.id).find(|id| tab.selected.contains(id)))
                     .or(page.map(|(id, _)| id));
                 // Only what its card would offer a magnifier for (unlocked, readable, measured).
                 let shows = |id: u64| self.combine_draft.iter().any(|f| f.id == id && f.lock.is_none() && f.problem.is_none() && !f.sizes.is_empty());
                 if let Some(id) = id.filter(|id| shows(*id)) {
                     // From the page card that has the keyboard (or the selected page), if it's one
                     // of this file's.
-                    let at = self.combine_tab.card_focus_at.or(page).filter(|(file, _)| *file == id).map_or(0, |(_, nth)| nth);
-                    self.combine_tab.preview = Some(Preview { file: id, at, page: None, pages: None });
+                    let at = page.or(tab.card_focus_at).filter(|(file, _)| *file == id).map_or(0, |(_, nth)| nth);
+                    tab.preview = Some(Preview { file: id, at, page: None, pages: None });
                 }
             }
             _ => {}

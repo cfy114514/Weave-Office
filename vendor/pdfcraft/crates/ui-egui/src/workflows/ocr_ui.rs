@@ -291,10 +291,10 @@ impl PdfCraftApp {
         #[cfg(not(target_arch = "wasm32"))]
         if self.run_inline {
             work();
-        } else if let Err(error) = std::thread::Builder::new().name("pdfcraft-ocr".into()).spawn(work) {
-            if let Ok(mut state) = progress.lock() {
-                state.result = Some(Err(failed(&error.to_string())));
-            }
+        } else if let Err(error) = std::thread::Builder::new().name("pdfcraft-ocr".into()).spawn(work)
+            && let Ok(mut state) = progress.lock()
+        {
+            state.result = Some(Err(failed(&error.to_string())));
         }
         #[cfg(target_arch = "wasm32")]
         work();
@@ -352,10 +352,10 @@ impl PdfCraftApp {
         #[cfg(not(target_arch = "wasm32"))]
         if self.run_inline {
             work();
-        } else if let Err(error) = std::thread::Builder::new().name("pdfcraft-ocr-files".into()).spawn(work) {
-            if let Ok(mut state) = progress.lock() {
-                state.message = Some(failed(&error.to_string()));
-            }
+        } else if let Err(error) = std::thread::Builder::new().name("pdfcraft-ocr-files".into()).spawn(work)
+            && let Ok(mut state) = progress.lock()
+        {
+            state.message = Some(failed(&error.to_string()));
         }
         #[cfg(target_arch = "wasm32")]
         work();

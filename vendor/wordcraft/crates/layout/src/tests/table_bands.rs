@@ -96,10 +96,10 @@ fn table_bands_preserve_flow_and_place_strokes_inside_reserved_bands() {
                     next += h;
                 }
                 for it in items {
-                    if let Placed::Rule { x0, x1, y1, .. } = it {
-                        if x0 == x1 {
-                            assert!(*y1 <= next - width + 0.002);
-                        }
+                    if let Placed::Rule { x0, x1, y1, .. } = it
+                        && x0 == x1
+                    {
+                        assert!(*y1 <= next - width + 0.002);
                     }
                 }
             }

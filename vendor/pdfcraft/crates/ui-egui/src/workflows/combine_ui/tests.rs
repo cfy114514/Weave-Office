@@ -1,6 +1,24 @@
 use super::*;
 
 #[test]
+fn preview_selected_follows_reordered_files_and_ignores_unselected_page_focus() {
+    let mut app = PdfCraftApp::new();
+    app.stage_combine(vec![("a.txt".into(), b"A".to_vec()), ("b.txt".into(), b"B".to_vec())]);
+    app.combine_draft.reverse();
+    let first = app.combine_draft[0].id;
+    let last = app.combine_draft[1].id;
+    app.combine_draft[0].sizes = Arc::from([(100.0, 100.0); 4]);
+    app.combine_tab.selected.clear();
+    app.combine_tab.selected_pages = BTreeSet::from([(last, 0), (first, 3), (first, 1)]);
+    for (focus, expected) in [(None, (first, 1)), (Some((first, 2)), (first, 1)), (Some((first, 3)), (first, 3)), (Some((last, 0)), (last, 0))] {
+        app.combine_tab.card_focus_at = focus;
+        app.combine_tab.preview = None;
+        app.combine_apply(RowAction::PreviewSelected);
+        assert_eq!(app.combine_tab.preview.as_ref().map(|p| (p.file, p.at)), Some(expected));
+    }
+}
+
+#[test]
 fn utc_stamp_is_utc_minutes_and_clamps_pre_epoch() {
     use std::time::Duration;
     let at = |s: u64| utc_stamp(SystemTime::UNIX_EPOCH + Duration::from_secs(s));

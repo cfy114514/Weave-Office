@@ -227,6 +227,28 @@ mod tests {
     }
 
     #[test]
+    fn rejected_hosted_export_does_not_fall_back_to_a_local_picker() {
+        let services = crate::Services {
+            export_files: Some(Box::new(|request| {
+                assert_eq!(request.files.len(), 1);
+                assert!(request.files[0].bytes.starts_with(b"PK"));
+                Err("Host cancelled export".into())
+            })),
+            pick_save: Some(Box::new(|_| panic!("unexpected local save picker"))),
+            ..Default::default()
+        };
+        let mut app = SlideApp::new(deckcraft_engine::Session::with_new(), services);
+        app.enable_hosted();
+        let before = app.session.active().unwrap().doc.clone();
+        let dirty = app.hosted_dirty();
+        assert!(!app.export_as("pptx", json!({})));
+        assert_eq!(app.status.as_ref().map(|(s, _)| s.as_str()), Some("Host cancelled export"));
+        assert_eq!(app.session.active().unwrap().doc, before);
+        assert_eq!(app.hosted_dirty(), dirty);
+        assert!(app.take_host_commands().is_empty());
+    }
+
+    #[test]
     fn hosted_export_without_handler_reports_failure() {
         let mut app = SlideApp::new(deckcraft_engine::Session::with_new(), crate::Services::default());
         app.enable_hosted();

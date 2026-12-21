@@ -43,6 +43,12 @@ pub(crate) fn publish_hosted(app: &mut WordApp, id: &str) -> Result<bool, String
     }
 }
 
+/// Windows can provide CRLF for the same text. Compare lines without allocating
+/// two new clipboard-sized strings. A missing final newline still matters.
+fn same_text(a: &str, b: &str) -> bool {
+    a == b || (a.ends_with('\n') == b.ends_with('\n') && a.lines().eq(b.lines()))
+}
+
 /// Add what the system clipboard holds to a paste command's params: its text (the ribbon and
 /// context-menu Paste send none), its HTML and RTF, and for Paste Special its picture. Params a
 /// caller already gave are kept. `Some` when the paste was done here instead (copied picture
@@ -52,7 +58,6 @@ pub(crate) fn fill(app: &mut WordApp, id: &str, params: &mut Value) -> Option<Re
         return None;
     }
     let o = params.as_object_mut()?;
-    let same_text = |a: &str, b: &str| a.replace("\r\n", "\n") == b.replace("\r\n", "\n");
     if let Some(read) = &app.services.clipboard_fragment {
         match read() {
             Some((fragment, own_copy)) => {
@@ -83,10 +88,10 @@ pub(crate) fn fill(app: &mut WordApp, id: &str, params: &mut Value) -> Option<Re
     }
     if let Some(explicit) = o.get("text").and_then(Value::as_str)
         && app.services.clipboard_text.as_ref().and_then(|f| f()).is_some_and(|current| {
-            !same_text(explicit, &current)
-                && !(current == "\u{2060}"
-                    && explicit.is_empty()
-                    && app.session.clipboard.as_ref().is_some_and(|fragment| fragment.clipboard_text().is_empty()))
+            let marker = current == "\u{2060}"
+                && explicit.is_empty()
+                && app.session.clipboard.as_ref().is_some_and(|fragment| fragment.clipboard_text().is_empty());
+            !marker && !same_text(explicit, &current)
         })
     {
         app.session.clipboard = None;
@@ -214,6 +219,16 @@ mod tests {
     use crate::paste_picture::ClipboardPicture;
     use serde_json::json;
     use wordcraft_engine::Session;
+
+    #[test]
+    fn clipboard_comparison_ignores_only_crlf_normalization() {
+        let samples = ["", "\n", "\r\n", "\r", "a", "a\r", "a\n", "a\r\n", "a\r\r\n", "a\n\n", "甲\r\n乙\n", "甲\n乙\r\n", "\u{2060}"];
+        for a in samples {
+            for b in samples {
+                assert_eq!(same_text(a, b), a.replace("\r\n", "\n") == b.replace("\r\n", "\n"), "{a:?} and {b:?}");
+            }
+        }
+    }
 
     fn app(services: Services) -> WordApp {
         WordApp::new(Session::new(wordcraft_doc::Document::new()), services)
