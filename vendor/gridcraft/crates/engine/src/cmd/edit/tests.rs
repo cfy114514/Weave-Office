@@ -179,7 +179,7 @@ fn set_values_can_store_strings_as_the_text_they_are() {
     assert_eq!(get(&mut s, "A5")["value"], json!(12.5));
     assert_eq!(get(&mut s, "B5")["value"], json!(true));
     assert_eq!(get(&mut s, "C5")["text"], "");
-    // `parse` is a flag, and anything else is a usage error rather than a quiet default.
+    // Unsupported parse modes fail rather than falling back to typed input.
     s.execute("range.setValues", json!({"range": "A7", "parse": true, "values": [["2.500"]]})).unwrap();
     assert_eq!(get(&mut s, "A7")["value"], json!(2.5));
     assert!(s.execute("range.setValues", json!({"range": "A8", "parse": "no", "values": [["x"]]})).is_err());
@@ -190,6 +190,27 @@ fn set_values_can_store_strings_as_the_text_they_are() {
     let d = s.doc().unwrap();
     let sh = d.wb.active().unwrap();
     assert!(d.wb.styles.get(sh.style_id(CellRef::parse("A9").unwrap())).align.wrap);
+}
+
+#[test]
+fn literal_import_preserves_expressions_and_rejects_truncation_before_editing() {
+    let mut s = Session::new();
+    s.new_workbook();
+    let row = ["00123", "05.04.2026", "=1+1", "+B2", "'preserve", "one\ntwo"];
+    s.execute("range.setValues", json!({"range": "A1", "parse": "literal", "values": [row]})).unwrap();
+    for (i, expected) in row.iter().enumerate() {
+        let cell = format!("{}1", (b'A' + i as u8) as char);
+        let got = s.execute("cell.get", json!({"cell": cell})).unwrap();
+        assert_eq!(got["value"], json!(expected));
+        assert!(got["formula"].is_null());
+    }
+    // The bottom-right cell fits once. An additional row or column must leave it untouched.
+    let last = "XFD1048576";
+    s.execute("range.setValues", json!({"range": last, "values": [[7]]})).unwrap();
+    for values in [json!([[1], [2]]), json!([[1, 2]])] {
+        assert!(s.execute("range.setValues", json!({"range": last, "values": values})).is_err());
+        assert_eq!(s.execute("cell.get", json!({"cell": last})).unwrap()["value"], json!(7.0));
+    }
 }
 
 #[test]

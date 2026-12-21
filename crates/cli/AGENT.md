@@ -90,12 +90,19 @@ name or by index. Index 1 inserts at the start. One past the last item appends.
 A larger index fails. Document indexes here count paragraphs. Use `x` and `y`
 for text on a slide or PDF page.
 
-For `set`, choose either one scalar `value` or a nonempty array of nonempty
-rows in `values`. A single cell such as `B2` is a starting point. A range such
+For `set`, choose `value` for typed input, `text` for one literal string, or
+`values` for a nonempty array of nonempty rows. A single cell such as `B2`
+is a starting point. A range such
 as `A1:B2` or `B2:A1` starts at its top-left cell and bounds the write. Even
 `A1:A1` limits the write to one cell. A matrix that would cross the range or
 worksheet edge fails before the first value is written. Cells outside a
 smaller matrix keep their values. Use `null` to clear an individual value.
+
+Use `text=000123` for one identifier. For a matrix, add `literal=true` to
+preserve all JSON strings, including leading zeros, date-like strings, a
+leading apostrophe and expressions such as `=1+1`. JSON numbers and booleans
+keep their types. Quote long identifiers as JSON strings. By default, strings
+in `values` are interpreted like typed input, including formulas.
 
 For large files, use the smallest path you need. Paragraph and table paths
 reach the entire body, including blocks beyond the engine's inspection preview.
@@ -110,7 +117,7 @@ slash or an invalid selector fails before the change.
 |---|---|
 | paragraph `/body/p[N]` | `text style align bold italic underline strike font size color highlight` |
 | `add /body --type` | `paragraph`, `heading` (`level=1..9`), `title`, `table` (`rows=1..1000 cols=1..63`), `pagebreak` |
-| cell or range `/Sheet1/A1`, `/Sheet1/A1:C3` | `value` (text, number or `=formula`), `values:=[[…]]` (from the top-left cell), `bold italic underline color fill font size format align wrap merge` |
+| cell or range `/Sheet1/A1`, `/Sheet1/A1:C3` | `value` (typed input or `=formula`), `text` (literal string), `values:=[[…]]` (optional `literal=true`), `bold italic underline color fill font size format align wrap merge` |
 | sheet `/Sheet1` | `name tabColor`; `add / --type sheet name=…`; `remove /Sheet1/A1:B2` clears the cells |
 | slide `/slide[N]` | `layout notes hidden`; `add / --type slide layout= title= body=` |
 | shape `/slide[N]/shape[M]` | `text` (a newline starts a paragraph) `bold italic underline font size color align fill x y w h name`; `add /slide[N] --type textbox text= x= y= w= h=` |

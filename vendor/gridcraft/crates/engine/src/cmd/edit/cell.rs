@@ -183,32 +183,50 @@ pub(crate) fn json_to_input(v: &Json) -> String {
     }
 }
 
+enum StringMode {
+    Typed,
+    FormulasOnly,
+    Literal,
+}
+
+impl StringMode {
+    fn preserves(&self, text: &str) -> bool {
+        match self {
+            Self::Typed => false,
+            Self::FormulasOnly => !text.starts_with('='),
+            Self::Literal => true,
+        }
+    }
+}
+
 pub(super) fn range_set_values(s: &mut Session, p: &Json) -> Result<Json> {
     let sheet = target_sheet(s, p)?;
     let start = target_range(s, p)?.start;
     let Some(rows) = p.get("values").and_then(Json::as_array) else { return Err(bad("range.setValues", "missing `values` (array of rows)")) };
     // A string is run through typed input by default, which reads it with en-US rules: a caller
     // sending "05.04.2026" from a dd.mm.yyyy export got 4 May, and "2.500" became 2.5, in silence
-    // (#2255). `parse: false` stores a string as the text it is; numbers, booleans and formulas
-    // are unaffected either way.
-    let parse = match p.get("parse") {
-        None | Some(Json::Null) => true,
-        Some(Json::Bool(b)) => *b,
-        Some(other) => return Err(bad("range.setValues", format!("parse {other}: true or false"))),
+    // (#2255). Keep the legacy false mode's handling of formulas. Literal mode is for
+    // importing external strings including identifiers and unevaluated expressions.
+    let mode = match p.get("parse") {
+        None | Some(Json::Null | Json::Bool(true)) => StringMode::Typed,
+        Some(Json::Bool(false)) => StringMode::FormulasOnly,
+        Some(Json::String(name)) if name == "literal" => StringMode::Literal,
+        Some(other) => return Err(bad("range.setValues", format!("parse {other}: true, false or \"literal\""))),
     };
-    if rows.len() > MAX_ROWS as usize {
+    // Validate before editing so an overrun never leaves a truncated import.
+    if rows.len() > (MAX_ROWS - start.row) as usize {
         return Err(bad("range.setValues", "too many rows"));
+    }
+    let width = (gridcraft_core::MAX_COLS - start.col) as usize;
+    if rows.iter().any(|row| row.as_array().is_some_and(|cells| cells.len() > width)) {
+        return Err(bad("range.setValues", "too many columns"));
     }
     let mut count = 0;
     edit(s, |cx| {
         for (ri, row) in rows.iter().enumerate() {
-            let cols: Vec<&Json> = match row.as_array() {
-                Some(a) => a.iter().collect(),
-                None => vec![row],
-            };
+            let cols = row.as_array().map(Vec::as_slice).unwrap_or_else(|| std::slice::from_ref(row));
             for (ci, v) in cols.iter().enumerate() {
-                let Some(at) = start.offset(ri as i64, ci as i64) else { continue };
-                let input = json_to_input(v);
+                let at = start.offset(ri as i64, ci as i64).ok_or_else(|| bad("range.setValues", "cell outside sheet"))?;
                 let cell = match v {
                     Json::Number(n) => Some(Cell {
                         value: Value::number(n.as_f64().unwrap_or(0.0)),
@@ -218,10 +236,7 @@ pub(super) fn range_set_values(s: &mut Session, p: &Json) -> Result<Json> {
                     Json::Bool(b) => {
                         Some(Cell { value: Value::Bool(*b), formula: None, style: cx.wb.sheet(sheet).map(|sh| sh.style_id(at)).unwrap_or_default() })
                     }
-                    // Text as given: no date or number reading, and a leading `'` is part of the
-                    // text rather than the marker that makes it text. A formula is still a
-                    // formula, which is what the ticket asks for and what `=` means in a cell.
-                    Json::String(text) if !parse && !text.starts_with('=') => {
+                    Json::String(text) if mode.preserves(text) => {
                         let mut style = cx.wb.sheet(sheet).map(|sh| sh.style_id(at)).unwrap_or_default();
                         // Line breaks still turn on Wrap Text, as typed input does.
                         if text.contains('\n') && !cx.wb.styles.get(style).align.wrap {
@@ -229,7 +244,8 @@ pub(super) fn range_set_values(s: &mut Session, p: &Json) -> Result<Json> {
                         }
                         Some(Cell { value: Value::Text(text.as_str().into()), formula: None, style })
                     }
-                    _ => input_to_cell(&input, sheet, at, &mut cx.wb)?,
+                    Json::String(text) => input_to_cell(text, sheet, at, &mut cx.wb)?,
+                    _ => input_to_cell(&json_to_input(v), sheet, at, &mut cx.wb)?,
                 };
                 let sh = cx.sheet_mut(sheet)?;
                 match cell {

@@ -50,6 +50,21 @@ def check(binary, folder):
                 if cells[f"{col}{row}"] != value:
                     raise ValueError(f"Incorrect XLSX data in {col}{row}")
 
+    ids = ["6222000000001234567", "=1+1", "'keep", 3.25, True]
+    run("set", book.name, "/Sheet1/A4", "text=000123")
+    run("batch", book.name, steps=[
+        {"set": "/Sheet1/F4:B4", "props": {"values": [ids], "literal": True}},
+    ])
+    if run("get", book.name, "/Sheet1/A4:F4")["values"] != [["000123", *ids]]:
+        raise ValueError("Literal XLSX data changed on reopen")
+    with zipfile.ZipFile(book) as archive:
+        sheet = ET.fromstring(archive.read("xl/worksheets/sheet1.xml"))
+        for ref in ["A4", "B4", "C4", "D4"]:
+            cell = sheet.find(f".//{{*}}c[@r='{ref}']")
+            if (cell is None or cell.get("t") not in {"s", "inlineStr"}
+                    or cell.find("{*}f") is not None):
+                raise ValueError(f"Expected literal text in {ref}")
+
     before = book.read_bytes()
     run("set", book.name, "/Sheet1/A1", "value=1", "--dry-run")
     run("set", book.name, "/Sheet1/B1", "value=1", "--password", "--dry-run", expect=2)

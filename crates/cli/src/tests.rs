@@ -1497,6 +1497,93 @@ fn matrix_edits_use_the_same_normalized_corners_as_reads_and_formatting() {
 }
 
 #[test]
+fn literal_cells_round_trip_without_guessing_types_or_evaluating_formulas() {
+    let temp = tempfile::tempdir().unwrap();
+    let d = temp.path();
+    ok(d, &["create", "ids.xlsx"]);
+    ok(
+        d,
+        &["set", "ids.xlsx", "/Sheet1/A1", "text=0000042", "bold=true"],
+    );
+    ok(d, &["set", "ids.xlsx", "/Sheet1/B1", "format=Text"]);
+    ok(d, &["set", "ids.xlsx", "/Sheet1/B1", "text==A1+1"]);
+    ok(d, &["set", "ids.xlsx", "/Sheet1/C1", "text=true"]);
+    ok(d, &["set", "ids.xlsx", "/Sheet1/D1", "text=null"]);
+    ok(d, &["set", "ids.xlsx", "/Sheet1/E3", "value=clear-me"]);
+    let matrix = json!([
+        [
+            "6222000000001234567",
+            "05.04.2026",
+            "2.500",
+            "TRUE",
+            "单\n号"
+        ],
+        ["=1+2", "+A1", "'保留", true, null]
+    ]);
+    ok(
+        d,
+        &[
+            "set",
+            "ids.xlsx",
+            "/Sheet1/E3:A2",
+            &format!("values:={matrix}"),
+            "literal=true",
+        ],
+    );
+    let one = ok(d, &["get", "ids.xlsx", "/Sheet1/A1:D1"]);
+    assert_eq!(one["values"], json!([["0000042", "=A1+1", "true", "null"]]));
+    let many = ok(d, &["get", "ids.xlsx", "/Sheet1/A2:E3"]);
+    assert_eq!(many["values"], matrix);
+    for cell in ["B1", "A3", "B3"] {
+        let node = ok(d, &["get", "ids.xlsx", &format!("/Sheet1/{cell}")]);
+        assert!(node["formula"].is_null(), "{node}");
+    }
+    let steps = r#"[{"set":"/Sheet1/A4","props":{"text":"=3+4"}},
+                    {"set":"/Sheet1/B4","props":{"literal":true,"values":[["001",3.5]]}},
+                    {"set":"/Sheet1/D4","props":{"literal":false,"values":[["=C4*2","002"]]}}]"#;
+    let (code, reply) = cli(d, &["batch", "ids.xlsx"], steps);
+    assert_eq!(code, 0, "{reply}");
+    let row = ok(d, &["get", "ids.xlsx", "/Sheet1/A4:E4"]);
+    assert_eq!(row["values"], json!([["=3+4", "001", 3.5, 7.0, 2.0]]));
+    let formula = ok(d, &["get", "ids.xlsx", "/Sheet1/D4"]);
+    assert_eq!(formula["formula"], "=C4*2");
+}
+
+#[test]
+fn ambiguous_literal_options_fail_without_publishing_a_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let d = temp.path();
+    ok(d, &["create", "ids.xlsx"]);
+    let original = std::fs::read(d.join("ids.xlsx")).unwrap();
+    for args in [
+        &["A1", "text=001", "value=1"][..],
+        &["A1", "values:=[[2]]", "text=abc"],
+        &["A1", "text=abc", "literal=false"],
+        &["A1", "value=1", "literal=true"],
+        &["A1", "literal=true"],
+        &["A1", "values:=[[1]]", "literal:=0"],
+        &["A1", "values:=[[1]]", "literal=typo"],
+        &["A1", "text:=123"],
+        &["A1", "text:=null"],
+        &["A1:A1", "text=one"],
+        &["A1:B2", "text=abc"],
+        &["XFD1", "values:=[[1,2]]", "literal=true"],
+    ] {
+        let path = format!("/Sheet1/{}", args[0]);
+        let mut cmd = vec!["set", "ids.xlsx", &path, "--out", "bad.xlsx"];
+        cmd.extend_from_slice(&args[1..]);
+        let (_, error) = err(d, &cmd, "");
+        assert_eq!(error["code"], "invalid_params", "{cmd:?}");
+        assert!(!d.join("bad.xlsx").exists());
+    }
+    ok(
+        d,
+        &["set", "ids.xlsx", "/Sheet1/A1", "text=001", "--dry-run"],
+    );
+    assert_eq!(std::fs::read(d.join("ids.xlsx")).unwrap(), original);
+}
+
+#[test]
 fn invalid_matrices_never_write_partial_cells_or_an_output_copy() {
     let temp = tempfile::tempdir().unwrap();
     let d = temp.path();

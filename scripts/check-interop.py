@@ -182,6 +182,25 @@ class Documents(unittest.TestCase):
         for i, page in enumerate(read.pages, 1):
             self.assertIn(f"Weave sample {i}", page.extract_text())
 
+    def test_literal_import(self):
+        path = self.folder / "orders.xlsx"
+        self.cli("create", path)
+        row = ["00123", "6222000000001234567", "2.500", "05.04.2026", "=1+1",
+               "+A1", "-A1", "TRUE", "'keep", True, 123.75, None, "单\n号"]
+        self.cli("set", path, "/Sheet1/M1:A1", "values:=" + json.dumps([row]), "literal=true")
+        self.cli("set", path, "/Sheet1/A2", "text=0000042", "bold=true")
+        self.cli("set", path, "/Sheet1/B2", "value==K1*2")
+        sheet = load_workbook(path).active
+        self.assertEqual([c.value for c in sheet[1]], row)
+        for cell, source in zip(sheet[1], row):
+            if isinstance(source, str):
+                self.assertEqual(cell.data_type, "s", cell.coordinate)
+        self.assertTrue(sheet["M1"].alignment.wrap_text)
+        self.assertEqual(sheet["A2"].value, "0000042")
+        self.assertTrue(sheet["A2"].font.bold)
+        self.assertEqual(sheet["B2"].value, "=K1*2")
+        self.assertEqual(load_workbook(path, data_only=True).active["B2"].value, 247.5)
+
     def test_cli_boundaries(self):
         path = self.folder / "budget.xlsx"
         self.cli("create", path)

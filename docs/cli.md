@@ -59,6 +59,17 @@ weave-office set 报价.xlsx /Sheet1/B2:C3 'values:=[[1,2],[3,4]]' --json
 
 单个地址允许矩阵向右和向下展开。显式范围限制写入，`C3:B2` 和 `B2:C3` 都从 B2 开始。`B2:B2` 只允许一个值。数值、文字、布尔值和 `null` 可作为元素。越过选区或工作表边界、空行、对象、同时传入 `value` 和 `values` 都会被拒绝。将公式作为 `value` 传入，例如 `'value==SUM(B2:C3)'`。
 
+### 原样保存编号和以等号开头的文本
+
+默认的 `value` 和 `values` 会像在表格里输入一样识别数字、日期和公式。一个订单号用 `text=`，批量写入外部数据用 `values` 搭配 `literal=true`。
+
+```sh
+weave-office set 报价.xlsx /Sheet1/A2 text=000123 --json
+weave-office set 报价.xlsx /Sheet1/A3 'values:=[["6222000000001234567","=1+1",3.5,true,null]]' literal=true --json
+```
+
+第二条命令保留前两列的字符串，`=1+1` 不会计算。后三列分别写入数值、布尔值并清空原有内容。长编号请在 JSON 里加双引号，数值本身受电子表格精度限制。`batch` 也支持 `"props":{"text":"000123"}` 和 `"props":{"values":[["001","=A1"]],"literal":true}`。一次只能选用 `text`、`value`、`values` 其中一项，`literal` 只与 `values` 搭配。
+
 不要重复选项、同名参数或 JSON 字段。缺少值、额外的批处理字段和不适用于当前操作的选项会报错。名称或口令以 `--` 起头时使用 `--选项=值` 的形式。连续的 `get` 共享段落和表格位置索引，每次编辑或引擎命令都会使索引失效。
 
 ## 写盘

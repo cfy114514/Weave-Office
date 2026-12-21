@@ -225,8 +225,9 @@ Documents     /body/p[N]       text style (Heading1, Normal, Title …) align (l
                                bold italic underline strike (true|false) font size color (RRGGBB) highlight
               add /body --type paragraph|heading|table|pagebreak
                                heading: level=1..9 · table: rows cols
-Spreadsheets  /Sheet1/A1       value (text, number or =formula)
+Spreadsheets  /Sheet1/A1       value (typed input or =formula) or text (literal, e.g. text=00123)
               /Sheet1/A1:C3    values:=[[…],[…]] (from the range's top-left cell)
+                               literal=true with values preserves every string, even =formulas
               cell or range    bold italic underline (true|false) color fill (#RRGGBB) font size
                                format (General|Number|Currency|Percentage|Short Date|… or a code like 0.00)
                                align (left|center|right) wrap (true|false) merge (true|false)
@@ -567,7 +568,9 @@ mod sheet {
 
     const CELL_PROPS: &[&str] = &[
         "value",
+        "text",
         "values",
+        "literal",
         "bold",
         "italic",
         "underline",
@@ -586,8 +589,8 @@ mod sheet {
         !matches!(value, Value::Object(_) | Value::Array(_))
     }
 
-    /// range.setValues takes only a starting cell. It silently skips cells
-    /// beyond the grid, so validate the entire footprint before dispatch.
+    /// The engine takes only a starting cell. Check the user's explicit
+    /// rectangle as well as the sheet boundaries before dispatch.
     fn check_values(address: &view::sheet::Address, values: &Value) -> Result<(), CliError> {
         let bad = || {
             CliError::new(
@@ -630,6 +633,58 @@ mod sheet {
         Ok(())
     }
 
+    fn write_cells(
+        log: &mut Log<'_>,
+        sheet: &str,
+        address: &view::sheet::Address,
+        props: &Map<String, Value>,
+    ) -> Result<(), CliError> {
+        let start = address.bounds.start.a1();
+        if props.contains_key("literal") && !props.contains_key("values") {
+            return Err(CliError::new(
+                "invalid_params",
+                "literal needs values:=[[…]]; use text= for one literal string",
+            ));
+        }
+        match (props.get("value"), props.get("text"), props.get("values")) {
+            (None, None, None) => {}
+            (Some(v), None, None) if !address.explicit && scalar(v) => {
+                log.run(
+                    "cell.set",
+                    json!({"sheet": sheet, "cell": start, "input": as_text(v)}),
+                )?;
+            }
+            (None, Some(Value::String(text)), None) if !address.explicit => {
+                log.run(
+                    "range.setValues",
+                    json!({
+                        "sheet": sheet, "range": start, "values": [[text]], "parse": "literal",
+                    }),
+                )?;
+            }
+            (None, None, Some(values)) => {
+                check_values(address, values)?;
+                let literal = props
+                    .get("literal")
+                    .map(|v| as_bool("literal", v))
+                    .transpose()?
+                    .unwrap_or(false);
+                let mut params = json!({"sheet": sheet, "range": start, "values": values});
+                if literal {
+                    params["parse"] = json!("literal");
+                }
+                log.run("range.setValues", params)?;
+            }
+            _ => {
+                return Err(CliError::new(
+                    "invalid_params",
+                    "choose exactly one: value= for one scalar, text= for one literal string, or values:=[[…]] for a range",
+                ));
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn set(
         doc: &mut Doc,
         path: &str,
@@ -653,29 +708,11 @@ mod sheet {
             return Ok(reply(path, log, None));
         };
         check_props("a cell", props, CELL_PROPS)?;
+        write_cells(&mut log, &name, &address, props)?;
         let range = address.a1();
-        let start = address.bounds.start.a1();
-        if let Some(v) = props.get("value") {
-            if props.contains_key("values") || address.explicit || !scalar(v) {
-                return Err(CliError::new(
-                    "invalid_params",
-                    "use value= for one scalar in a single cell or values:=[[…]] for multiple cells",
-                ));
-            }
-            log.run(
-                "cell.set",
-                json!({"sheet": name, "cell": start, "input": as_text(v)}),
-            )?;
-        } else if let Some(v) = props.get("values") {
-            check_values(&address, v)?;
-            log.run(
-                "range.setValues",
-                json!({"sheet": name, "range": start, "values": v}),
-            )?;
-        }
         let formats: Vec<(&String, &Value)> = props
             .iter()
-            .filter(|(k, _)| !matches!(k.as_str(), "value" | "values"))
+            .filter(|(k, _)| !matches!(k.as_str(), "value" | "text" | "values" | "literal"))
             .collect();
         if !formats.is_empty() {
             log.run("sheet.activate", json!({"sheet": name}))?;
