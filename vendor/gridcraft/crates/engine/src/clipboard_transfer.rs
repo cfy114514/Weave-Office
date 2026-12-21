@@ -3,6 +3,7 @@
 use std::sync::Arc;
 
 use gridcraft_core::{MAX_COLS, MAX_ROWS, RangeRef};
+use gridcraft_formula::{Expr, RefKind, Reference, SheetSel};
 use serde_json::{Value as Json, json};
 
 use crate::{Clipboard, DocState, EngineError, Result, Session, cmd, push_history};
@@ -46,10 +47,14 @@ fn one_step(before: &DocState, after: &mut DocState) {
 // External workbook references cannot yet be authored. A move is safe only when
 // every cell formula dependency stays on its side of the cut boundary. Dynamic
 // references and workbook-scoped names cannot be proven local, so refuse them.
-fn check_formula_boundary(clipboard: &Clipboard) -> Result<()> {
-    use gridcraft_formula::{Expr, SheetSel};
+fn prepared_copy(clipboard: &Clipboard, at: gridcraft_core::CellRef) -> Result<Clipboard> {
     let wb = &clipboard.wb;
-    let source_name = &wb.sheets[clipboard.sheet].name;
+    let missing = || invalid("The cut sheet no longer exists.");
+    let source_name = &wb.sheet(clipboard.sheet).ok_or_else(missing)?.name;
+    let dr = i64::from(at.row) - i64::from(clipboard.range.start.row);
+    let dc = i64::from(at.col) - i64::from(clipboard.range.start.col);
+    let mut copy = clipboard.clone();
+    copy.cut = false;
     if !wb.names.is_empty() {
         return Err(invalid("Moving cells from a workbook with defined names is not supported yet; the cut was kept."));
     }
@@ -85,9 +90,10 @@ fn check_formula_boundary(clipboard: &Clipboard) -> Result<()> {
         }
         for (cell, content) in sheet.cells.iter() {
             let Some(formula) = &content.formula else { continue };
-            let expr = formula.expr().ok_or_else(|| invalid("Cannot verify an unparsed formula; the cut was kept."))?;
+            let expr = formula.expr_arc().ok_or_else(|| invalid("Cannot verify an unparsed formula; the cut was kept."))?;
             let inside = si == clipboard.sheet && clipboard.range.contains(cell);
             let mut unsafe_reference = false;
+            let mut rewrite = false;
             expr.walk(&mut |node| match node {
                 Expr::Name(_) | Expr::Struct(_) | Expr::Invoke(_, _) => unsafe_reference = true,
                 Expr::Call(name, _) if matches!(name.as_str(), "INDIRECT" | "OFFSET" | "CELL" | "EVALUATE") => unsafe_reference = true,
@@ -103,6 +109,7 @@ fn check_formula_boundary(clipboard: &Clipboard) -> Result<()> {
                     let range = reference.range();
                     if inside {
                         unsafe_reference |= !same_sheet || !clipboard.range.contains_range(&range);
+                        rewrite |= needs_shift(reference, dr, dc);
                     } else {
                         unsafe_reference |= same_sheet && clipboard.range.intersects(&range);
                     }
@@ -114,69 +121,77 @@ fn check_formula_boundary(clipboard: &Clipboard) -> Result<()> {
                     "This move requires external workbook formula links or an unverified dependency; both workbooks and the cut were kept.",
                 ));
             }
+            // Keep the source snapshot shared for plain cells and relative
+            // formulas. Rewrite only the cells that a normal paste cannot
+            // relocate, while their parsed expressions are still available.
+            if rewrite {
+                let mut moved = content.clone();
+                let mut adjusted = crate::model::Formula::from_expr(shifted(Arc::unwrap_or_clone(expr), dr, dc));
+                adjusted.array = formula.array;
+                adjusted.dynamic = formula.dynamic;
+                moved.formula = Some(Arc::new(adjusted));
+                let dest = Arc::make_mut(&mut copy.wb).sheet_mut(clipboard.sheet).ok_or_else(missing)?;
+                dest.set_cell(cell, moved);
+            }
         }
     }
-    Ok(())
+    Ok(copy)
 }
 
 // The ordinary copy path shifts relative anchors. Pre-shift absolute anchors
 // and localize qualified references so an internal block keeps move semantics.
-fn prepared_copy(clipboard: &Clipboard, at: gridcraft_core::CellRef) -> Clipboard {
-    use gridcraft_formula::{Expr, RefKind, SheetSel};
-    let mut copy = clipboard.clone();
-    copy.cut = false;
-    let dr = i64::from(at.row) - i64::from(clipboard.range.start.row);
-    let dc = i64::from(at.col) - i64::from(clipboard.range.start.col);
-    let sheet = Arc::make_mut(&mut copy.wb).sheet_mut(clipboard.sheet).unwrap();
-    let cells: Vec<_> =
-        sheet.cells.iter_range(clipboard.range).filter(|(_, cell)| cell.formula.is_some()).map(|(at, cell)| (at, cell.clone())).collect();
-    for (at, mut cell) in cells {
-        let old = cell.formula.as_ref().unwrap();
-        let expr = old.expr().unwrap().map(&mut |node| match node {
-            Expr::Ref(mut reference) => {
-                reference.sheet = SheetSel::Current;
-                let shift = |anchor: &mut gridcraft_formula::Anchor| {
-                    if anchor.row_abs {
-                        anchor.row = (i64::from(anchor.row) + dr) as u32;
+fn needs_shift(reference: &Reference, dr: i64, dc: i64) -> bool {
+    if reference.sheet != SheetSel::Current {
+        return true;
+    }
+    let anchored = |a: &gridcraft_formula::Anchor| (dr != 0 && a.row_abs) || (dc != 0 && a.col_abs);
+    match &reference.kind {
+        RefKind::Cell(a) => anchored(a),
+        RefKind::Range(a, b) => anchored(a) || anchored(b),
+        RefKind::Rows(_, a, _, b) => dr != 0 && (*a || *b),
+        RefKind::Cols(_, a, _, b) => dc != 0 && (*a || *b),
+    }
+}
+
+fn shifted(expr: Expr, dr: i64, dc: i64) -> Expr {
+    expr.map(&mut |node| match node {
+        Expr::Ref(mut reference) => {
+            reference.sheet = SheetSel::Current;
+            let shift = |anchor: &mut gridcraft_formula::Anchor| {
+                if anchor.row_abs {
+                    anchor.row = (i64::from(anchor.row) + dr) as u32;
+                }
+                if anchor.col_abs {
+                    anchor.col = (i64::from(anchor.col) + dc) as u32;
+                }
+            };
+            match &mut reference.kind {
+                RefKind::Cell(anchor) => shift(anchor),
+                RefKind::Range(a, b) => {
+                    shift(a);
+                    shift(b);
+                }
+                RefKind::Rows(a, aa, b, ba) => {
+                    if *aa {
+                        *a = (i64::from(*a) + dr) as u32;
                     }
-                    if anchor.col_abs {
-                        anchor.col = (i64::from(anchor.col) + dc) as u32;
-                    }
-                };
-                match &mut reference.kind {
-                    RefKind::Cell(anchor) => shift(anchor),
-                    RefKind::Range(a, b) => {
-                        shift(a);
-                        shift(b);
-                    }
-                    RefKind::Rows(a, aa, b, ba) => {
-                        if *aa {
-                            *a = (i64::from(*a) + dr) as u32;
-                        }
-                        if *ba {
-                            *b = (i64::from(*b) + dr) as u32;
-                        }
-                    }
-                    RefKind::Cols(a, aa, b, ba) => {
-                        if *aa {
-                            *a = (i64::from(*a) + dc) as u32;
-                        }
-                        if *ba {
-                            *b = (i64::from(*b) + dc) as u32;
-                        }
+                    if *ba {
+                        *b = (i64::from(*b) + dr) as u32;
                     }
                 }
-                Expr::Ref(reference)
+                RefKind::Cols(a, aa, b, ba) => {
+                    if *aa {
+                        *a = (i64::from(*a) + dc) as u32;
+                    }
+                    if *ba {
+                        *b = (i64::from(*b) + dc) as u32;
+                    }
+                }
             }
-            other => other,
-        });
-        let mut formula = crate::model::Formula::from_expr(expr);
-        formula.array = old.array;
-        formula.dynamic = old.dynamic;
-        cell.formula = Some(Arc::new(formula));
-        sheet.set_cell(at, cell);
-    }
-    copy
+            Expr::Ref(reference)
+        }
+        other => other,
+    })
 }
 
 impl Session {
@@ -265,13 +280,12 @@ impl Session {
         if dest.merges.iter().any(|m| m.intersects(&footprint) && !footprint.contains_range(m)) {
             return Err(invalid("A move must include each merged destination area in full."));
         }
-        check_formula_boundary(clipboard)?;
         paste["at"] = Json::String(at.a1()); // An explicit anchor prevents copy-style tiling.
         paste["what"] = Json::String("all".into());
 
         let prepared = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| -> Result<(DocState, DocState, Json)> {
             let mut next_target = staged(target)?;
-            next_target.clipboard = Some(prepared_copy(clipboard, at));
+            next_target.clipboard = Some(prepared_copy(clipboard, at)?);
             // Prepare the target first. A target refusal never even attempts source cleanup.
             let result = next_target.execute("edit.pasteSpecial", paste)?;
             let mut next_source = staged(source)?;

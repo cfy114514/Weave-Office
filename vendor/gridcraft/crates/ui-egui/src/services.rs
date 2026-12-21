@@ -3,6 +3,11 @@ use super::printing;
 type PickSave = Box<dyn Fn(&str) -> Option<String>>;
 type OpenUrl = Box<dyn Fn(&str)>;
 type CopyHtml = Box<dyn FnMut(&str, &str) -> Result<(), String>>;
+type HostHeaderPrefix = Box<dyn FnMut(&mut egui::Ui, bool, bool) -> Vec<(String, serde_json::Value)>>;
+type CopyCells = Box<dyn FnMut(&gridcraft_engine::Clipboard, &str, &str) -> Result<(), String>>;
+type UpdateCells = Box<dyn FnMut(Option<&gridcraft_engine::Clipboard>)>;
+type MoveCells =
+    Box<dyn FnMut(&str, serde_json::Value, &gridcraft_engine::Clipboard, &gridcraft_engine::DocState) -> Result<serde_json::Value, String>>;
 type Download = Box<dyn Fn(&str, &[u8])>;
 type PrintPdf = Box<dyn Fn(&[u8])>;
 
@@ -10,7 +15,7 @@ type PrintPdf = Box<dyn Fn(&[u8])>;
 #[derive(Default)]
 pub struct Services {
     /// Host-owned File and quick access controls drawn before the ribbon tabs.
-    pub header_prefix: Option<Box<dyn FnMut(&mut egui::Ui, bool, bool) -> Vec<(String, serde_json::Value)>>>,
+    pub header_prefix: Option<HostHeaderPrefix>,
     /// Desktop: discover configured printers on a worker.
     pub printers: Option<printing::Discover>,
     /// Desktop: submit the PDF with the chosen settings on a worker.
@@ -27,16 +32,14 @@ pub struct Services {
     /// write (including any asynchronous fallback); an immediate error uses egui's text path.
     pub copy_html: Option<CopyHtml>,
     /// Publish a cell snapshot with its HTML and text alternatives in one host write.
-    pub copy_cells: Option<Box<dyn FnMut(&gridcraft_engine::Clipboard, &str, &str) -> Result<(), String>>>,
+    pub copy_cells: Option<CopyCells>,
     /// Read a host-validated cell snapshot for a user paste; None invalidates the old copy.
     pub paste_cells: Option<Box<dyn FnMut() -> Option<gridcraft_engine::Clipboard>>>,
     /// Report a consumed cut or canceled copy/cut so the host can retire its typed snapshot.
-    pub update_cells: Option<Box<dyn FnMut(Option<&gridcraft_engine::Clipboard>)>>,
+    pub update_cells: Option<UpdateCells>,
     /// Ask the host to move a cut across workbook editors. The host validates both editors
     /// and applies the move atomically; the UI must not paste into the target first.
-    pub request_cross_document_cut: Option<
-        Box<dyn FnMut(&str, serde_json::Value, &gridcraft_engine::Clipboard, &gridcraft_engine::DocState) -> Result<serde_json::Value, String>>,
-    >,
+    pub request_cross_document_cut: Option<MoveCells>,
     /// Read the HTML flavour of the system clipboard when the user pastes text, so cells the
     /// source spreadsheet recorded as numbers stay numbers ("Rp10,000.00" → 10000). `None` from
     /// the host pastes the plain text alone.

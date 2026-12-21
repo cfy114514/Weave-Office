@@ -287,6 +287,27 @@ fn formula_links_across_cut_boundary_are_refused_without_mutation() {
 }
 
 #[test]
+fn value_and_relative_formula_moves_share_the_source_until_a_rewrite_is_needed() {
+    let mut source = session();
+    let mut target = session();
+    set(&mut source, "A1", "7");
+    set(&mut source, "A2", "=A1+1");
+    set(&mut source, "D4", "=$D$3");
+    set(&mut source, "B1", "100");
+    for range in ["B1", "A1:A2"] {
+        let clip = cut(&mut source, range);
+        let prepared = prepared_copy(&clip, CellRef::parse("C3").unwrap()).unwrap();
+        assert!(!prepared.cut);
+        assert!(Arc::ptr_eq(&prepared.wb, &clip.wb));
+        if range == "A1:A2" {
+            Session::move_cut_between(&mut source, &mut target, &clip, &json!({"at":"C3"})).unwrap();
+            assert_eq!(value(&target, "C4"), Value::Number(8.0));
+            assert_eq!(target.execute("cell.get", json!({"cell":"C4"})).unwrap()["formula"], "=C3+1");
+        }
+    }
+}
+
+#[test]
 fn internal_absolute_and_qualified_references_follow_the_moved_block() {
     let mut source = session();
     let mut target = session();

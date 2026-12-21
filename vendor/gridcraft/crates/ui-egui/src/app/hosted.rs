@@ -200,6 +200,7 @@ mod tests {
         assert!(app.take_host_commands().is_empty());
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn hosted_exports_with_paths_are_queued_without_writing() {
         let mut session = gridcraft_engine::Session::new();
@@ -207,13 +208,8 @@ mod tests {
         let mut app = SheetApp::new(session, crate::Services::default());
         app.enable_hosted();
         for (id, extension) in [("file.exportPdf", "pdf"), ("file.exportCsv", "csv"), ("file.exportHtml", "html")] {
-            let path = std::env::temp_dir().join(format!(
-                "gridcraft-hosted-export-{}-{}-{}.{}",
-                std::process::id(),
-                std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos(),
-                extension,
-                extension
-            ));
+            let path = std::env::temp_dir().join(format!("gridcraft-hosted-export-{}-{id}.{extension}", std::process::id()));
+            assert!(path.symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound));
             let params = json!({"path": path});
             assert!(app.hosted_command(id, params.clone()).is_ok());
             assert!(!path.exists(), "{id} wrote outside the host");

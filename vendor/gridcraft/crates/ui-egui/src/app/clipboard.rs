@@ -105,11 +105,10 @@ impl SheetApp {
             self.sync_host_clipboard();
         }
         let explicit_text = params.get("text").and_then(Json::as_str);
-        let stale_fragment = self.session.clipboard.as_ref().is_some_and(|clip| {
-            explicit_text
-                .is_some_and(|text| !(clip.text.is_empty() && text == "\u{2060}") && !Self::same_clipboard_text(Some(text), Some(&clip.text)))
-        });
-        if stale_fragment {
+        if let Some(clip) = self.session.clipboard.as_ref()
+            && let Some(text) = explicit_text
+            && !(clip.text.is_empty() && text == "\u{2060}" || Self::same_clipboard_text(Some(text), Some(&clip.text)))
+        {
             self.session.clipboard = None;
         }
         let used_typed_clipboard = self.services.paste_cells.is_some() && self.session.clipboard.is_some();
@@ -119,10 +118,9 @@ impl SheetApp {
             && let Some(clip) = self.session.clipboard.as_ref()
             && let Some(object) = params.as_object_mut()
         {
-            if !object.contains_key("text")
-                || object.get("text").and_then(Json::as_str) == Some("\u{2060}") && clip.text.is_empty()
-                || Self::same_clipboard_text(object.get("text").and_then(Json::as_str), Some(&clip.text))
-            {
+            // Any mismatched string already discarded the structured copy above.
+            // Send its canonical line endings to the engine without comparing a large paste twice.
+            if object.get("text").is_none_or(Json::is_string) {
                 object.insert("text".into(), json!(clip.text));
             }
         } else if self.services.paste_cells.is_some()
@@ -178,13 +176,11 @@ impl SheetApp {
     /// Whether two clipboard texts are the same copy: trailing line breaks don't count, as in the
     /// engine's `edit.paste`, and CRLF matches LF (egui's `Event::Paste` text may keep the host's).
     fn same_clipboard_text(a: Option<&str>, b: Option<&str>) -> bool {
-        fn chars(t: &str) -> impl Iterator<Item = char> + '_ {
-            t.trim_end_matches(['\r', '\n']).chars().filter(|c| *c != '\r')
-        }
-        match (a, b) {
-            (Some(a), Some(b)) => chars(a).eq(chars(b)),
-            _ => false,
-        }
+        let (Some(a), Some(b)) = (a, b) else { return false };
+        let a = a.trim_end_matches(['\r', '\n']);
+        let b = b.trim_end_matches(['\r', '\n']);
+        // A lone CR inside the text is data. Dropping it could consume an unrelated cut.
+        a == b || a.lines().eq(b.lines())
     }
 }
 
@@ -196,7 +192,9 @@ mod tests {
         rc::Rc,
     };
 
-    fn hosted_with_clipboard() -> (SheetApp, Rc<RefCell<Option<gridcraft_engine::Clipboard>>>, Rc<RefCell<usize>>) {
+    type TypedClipboard = Rc<RefCell<Option<gridcraft_engine::Clipboard>>>;
+
+    fn hosted_with_clipboard() -> (SheetApp, TypedClipboard, Rc<RefCell<usize>>) {
         let typed = Rc::new(RefCell::new(None));
         let invalidations = Rc::new(RefCell::new(0));
         let mut services = crate::Services::default();
@@ -293,6 +291,22 @@ mod tests {
         app.hosted_command("edit.clearClipboard", json!({})).unwrap();
         assert_eq!(reads.get(), 1, "explicit cancel reads the current host copy");
         assert!(typed.borrow().is_none());
+    }
+
+    #[test]
+    fn clipboard_matching_accepts_windows_line_endings_but_preserves_lone_returns() {
+        assert!(SheetApp::same_clipboard_text(Some("一\r\n二\r\n"), Some("一\n二")));
+        assert!(SheetApp::same_clipboard_text(Some("A\rB\n"), Some("A\rB")));
+        assert!(!SheetApp::same_clipboard_text(Some("A\rB"), Some("AB\n")));
+        assert!(!SheetApp::same_clipboard_text(None, Some("")));
+
+        let (mut app, typed, invalidations) = hosted_with_clipboard();
+        app.hosted_command("cell.set", json!({"cell": "A1", "input": "AB"})).unwrap();
+        app.hosted_command("edit.cut", json!({"range": "A1"})).unwrap();
+        app.hosted_command("edit.paste", json!({"at": "B1", "text": "A\rB"})).unwrap();
+        assert_eq!(app.hosted_command("cell.get", json!({"cell": "A1"})).unwrap()["input"], "AB");
+        assert!(typed.borrow().as_ref().is_some_and(|copy| copy.cut));
+        assert_eq!(*invalidations.borrow(), 0);
     }
 
     #[test]
