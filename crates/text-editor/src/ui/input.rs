@@ -5,6 +5,7 @@
 
 use super::*;
 use egui::Event;
+use std::mem;
 
 enum Action {
     Command(&'static str),
@@ -149,19 +150,54 @@ fn uses_widget(event: &Event) -> bool {
                     | Key::PageUp
                     | Key::PageDown
             ) || (*key == Key::A && modifiers.command)
+                // TextEdit also handles control-key deletion and, on macOS,
+                // the native control-key movement bindings.
+                || (modifiers.ctrl && matches!(key,
+                    Key::H | Key::K | Key::U | Key::W
+                    | Key::P | Key::N | Key::B | Key::F | Key::A | Key::E))
         }
         _ => false,
     }
 }
 
-// A single widget pass owns navigation, deletion and IME composition. Apply
-// commands before this span immediately, and use the widget's updated caret
-// for commands following it. Keep ordinary edits between two widget events
-// inside TextEdit, where their order is already correct.
-pub(super) fn collect(app: &mut TextApp, ui: &Ui) -> Batch {
-    if app.palette.is_some() {
-        return Batch::default();
+/// Most input needs one TextEdit pass. If a command separates two native
+/// edits, let the widget process the prefix with its real layout and cursor
+/// before applying that command. Only the final pass paints the document.
+#[derive(Default)]
+pub(super) struct Passes(Vec<Pass>);
+
+#[derive(Default)]
+struct Pass {
+    events: Vec<Event>,
+    commands: Batch,
+}
+
+impl Passes {
+    pub(super) fn run(
+        self,
+        app: &mut TextApp,
+        ui: &mut Ui,
+        show: impl Fn(&mut TextApp, &mut Ui) -> egui::text_edit::TextEditOutput,
+    ) {
+        for mut pass in self.0 {
+            let mut child = ui.new_child(egui::UiBuilder::new());
+            child.set_clip_rect(Rect::NOTHING);
+            ui.input_mut(|input| mem::swap(&mut input.events, &mut pass.events));
+            let output = show(app, &mut child);
+            ui.input_mut(|input| mem::swap(&mut input.events, &mut pass.events));
+            if output.response.changed() {
+                app.changed();
+            }
+            pass.commands.apply(app, ui);
+        }
     }
+}
+
+pub(super) fn collect(app: &mut TextApp, ui: &Ui) -> (Passes, Batch) {
+    if app.palette.is_some() {
+        return Default::default();
+    }
+    let mut passes = Passes::default();
     let markdown = app.kind == Kind::Markdown;
     let editable =
         !(markdown && app.view == View::Reading) && ui.memory(|m| m.has_focus(app.text_id()));
@@ -211,59 +247,80 @@ pub(super) fn collect(app: &mut TextApp, ui: &Ui) -> Batch {
         if actions.is_empty() {
             return;
         }
-        // Text between these two positions is already in the right place
-        // for TextEdit. A normal frame never moves or clones its strings.
+        // Leave the last stretch of navigation to the painted TextEdit.
+        // Commands before it need a prefix pass only if navigation preceded
+        // them too. Ordinary typing never clones an event or allocates a pass.
         let early_end = actions
             .iter()
             .rfind(|(i, _)| *i < first_native)
-            .map_or(0, |&(i, _)| i);
+            .map_or(0, |&(i, _)| i + 1);
+        let prefix_end = actions
+            .iter()
+            .rfind(|(i, action)| {
+                *i >= first_native && *i < last_native && !matches!(action, Action::ImeKey)
+            })
+            .map_or(0, |&(i, _)| i + 1);
         let late_start = actions
             .iter()
             .find(|(i, _)| *i > last_native && *i >= first_native)
             .map_or(input.events.len(), |&(i, _)| i);
-        let mut actions = actions.into_iter().peekable();
+
+        let mut commands = actions.into_iter().peekable();
+        let mut prefix = Pass::default();
         let mut position = 0;
         input.events.retain_mut(|event| {
             let index = position;
             position += 1;
-            let target = if index < first_native {
+            let action = commands.next_if(|(i, _)| *i == index).map(|(_, a)| a);
+            if matches!(action, Some(Action::ImeKey)) {
+                return false;
+            }
+            let target = if index < early_end {
                 &mut early
-            } else {
+            } else if index < prefix_end {
+                if action.is_none() {
+                    let native = uses_widget(event);
+                    if native && !prefix.commands.0.is_empty() {
+                        passes.0.push(mem::take(&mut prefix));
+                    }
+                    if native
+                        || (prefix.commands.0.is_empty()
+                            && matches!(event, Event::Text(_) | Event::Paste(_)))
+                    {
+                        // retain_mut drops the placeholder immediately. Move
+                        // the original event, including any large paste.
+                        prefix.events.push(mem::replace(event, Event::PointerGone));
+                        return false;
+                    }
+                }
+                &mut prefix.commands
+            } else if index >= late_start {
                 &mut late
+            } else {
+                return true;
             };
-            if let Some((_, action)) = actions.next_if(|(i, _)| *i == index) {
-                if matches!(action, Action::ImeKey) {
-                    return false;
-                }
-                if index >= first_native
-                    && index <= last_native
-                    && matches!(
-                        action,
-                        Action::Newline
-                            | Action::Pair(_)
-                            | Action::Command("edit.indent" | "edit.outdent")
-                    )
-                {
-                    return true;
-                }
+            if let Some(action) = action {
                 target.0.push(action);
                 return false;
             }
-            if editable && (index < early_end || index > late_start) {
-                match event {
-                    Event::Text(text) if !text.is_empty() && text != "\n" && text != "\r" => {
-                        target.text(text)
-                    }
-                    Event::Paste(text) if !text.is_empty() => target.text(text),
-                    _ => return true,
-                }
-                return false;
+            if !editable {
+                return true;
             }
-            true
+            match event {
+                Event::Text(text) if !text.is_empty() && text != "\n" && text != "\r" => {
+                    target.text(text)
+                }
+                Event::Paste(text) if !text.is_empty() => target.text(text),
+                _ => return true,
+            }
+            false
         });
+        if !prefix.commands.0.is_empty() {
+            passes.0.push(prefix);
+        }
     });
     early.apply(app, ui);
-    late
+    (passes, late)
 }
 
 fn toggle_task(app: &mut TextApp) {

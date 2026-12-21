@@ -231,7 +231,7 @@ fn families(ctx: &egui::Context) -> (FontFamily, FontFamily) {
 pub fn show(app: &mut TextApp, ui: &mut Ui) {
     ensure_fonts(ui.ctx());
     crate::sidebar::begin_frame(app);
-    let late = input::collect(app, ui);
+    let (passes, late) = input::collect(app, ui);
     if app.ribbon_tab.is_some() {
         egui::Panel::top("weave-text-commands")
             .exact_size(36.0)
@@ -271,7 +271,7 @@ pub fn show(app: &mut TextApp, ui: &mut Ui) {
     };
     egui::CentralPanel::no_frame()
         .frame(egui::Frame::NONE.fill(background))
-        .show(ui, |ui| editor(app, ui));
+        .show(ui, |ui| editor(app, ui, passes));
     late.apply(app, ui);
     crate::palette::show(app, &ui.ctx().clone());
 }
@@ -1219,7 +1219,7 @@ fn revealed_lines(app: &TextApp, focused: bool) -> Vec<Range<usize>> {
     vec![lines]
 }
 
-fn editor(app: &mut TextApp, ui: &mut Ui) {
+fn editor(app: &mut TextApp, ui: &mut Ui, passes: input::Passes) {
     let ctx = ui.ctx().clone();
     let text_id = app.text_id();
     let markdown = app.kind == Kind::Markdown;
@@ -1297,39 +1297,43 @@ fn editor(app: &mut TextApp, ui: &mut Ui) {
             .horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
                 ui.add_space(gutter + side);
-                let cache = &mut app.cache;
-                let reveal_lines = &reveal_lines;
-                let mut layouter =
-                    |ui: &Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| -> Arc<Galley> {
-                        let text = buf.as_str();
-                        cache.update(text, kind, language);
-                        let mut style = style.clone();
-                        style.wrap_width = if wrap { wrap_width } else { f32::INFINITY };
-                        cache.layout(ui, text, style, view, reveal_lines, &measure)
+                let show_edit = |app: &mut TextApp, ui: &mut Ui| {
+                    let cache = &mut app.cache;
+                    let reveal_lines = &reveal_lines;
+                    let mut layouter =
+                        |ui: &Ui, buf: &dyn egui::TextBuffer, wrap_width: f32| -> Arc<Galley> {
+                            let text = buf.as_str();
+                            cache.update(text, kind, language);
+                            let mut style = style.clone();
+                            style.wrap_width = if wrap { wrap_width } else { f32::INFINITY };
+                            cache.layout(ui, text, style, view, reveal_lines, &measure)
+                        };
+                    let mut buffer = crate::history::Buffer {
+                        text: &mut app.text,
+                        history: &mut app.history,
+                        time: ui.input(|input| input.time),
                     };
-                let mut buffer = crate::history::Buffer {
-                    text: &mut app.text,
-                    history: &mut app.history,
-                    time: ui.input(|input| input.time),
+                    let edit = egui::TextEdit::multiline(&mut buffer)
+                        .id(text_id)
+                        .frame(egui::Frame::NONE)
+                        .margin(egui::Margin::symmetric(0, if markdown { 28 } else { 6 }))
+                        .desired_width(if wrap {
+                            width
+                        } else {
+                            width.max(available - gutter - side)
+                        })
+                        .min_size(vec2(0.0, height))
+                        .lock_focus(true)
+                        .interactive(!reading && app.palette.is_none())
+                        .layouter(&mut layouter);
+                    let mut output = edit.show(ui);
+                    // The application already owns the delta history. Drop the
+                    // widget's duplicate full-document snapshots after this pass.
+                    output.state.clear_undoer();
+                    output
                 };
-                let edit = egui::TextEdit::multiline(&mut buffer)
-                    .id(text_id)
-                    .frame(egui::Frame::NONE)
-                    .margin(egui::Margin::symmetric(0, if markdown { 28 } else { 6 }))
-                    .desired_width(if wrap {
-                        width
-                    } else {
-                        width.max(available - gutter - side)
-                    })
-                    .min_size(vec2(0.0, height))
-                    .lock_focus(true)
-                    .interactive(!reading && app.palette.is_none())
-                    .layouter(&mut layouter);
-                let mut output = edit.show(ui);
-                // The application already owns the delta history. Drop the
-                // widget's duplicate full-document snapshots after this pass.
-                output.state.clear_undoer();
-                output
+                passes.run(app, ui, show_edit);
+                show_edit(app, ui)
             })
             .inner;
         if app.typewriter {
@@ -1812,184 +1816,7 @@ mod tests {
         }
     }
 
-    fn replay(
-        kind: Kind,
-        name: &str,
-        initial: &str,
-        events: Vec<egui::Event>,
-    ) -> (TextApp, egui::Context) {
-        let mut app = TextApp::from_bytes(kind, name, initial.as_bytes()).unwrap();
-        let ctx = egui::Context::default();
-        app.select(Selection::caret(initial.len()));
-        for _ in 0..3 {
-            frame(&mut app, &ctx, 900.0, vec![]).drop_without_applying_deltas();
-        }
-        frame(&mut app, &ctx, 900.0, events).drop_without_applying_deltas();
-        (app, ctx)
-    }
-
-    fn typed(text: &str) -> egui::Event {
-        egui::Event::Text(text.into())
-    }
-
-    #[test]
-    fn coalesced_text_and_repeated_enters_keep_every_character_in_order() {
-        let enter = shortcut(Key::Enter, Modifiers::NONE);
-        let events = vec![
-            typed("n"),
-            typed("e"),
-            typed("w"),
-            enter.clone(),
-            typed("中文"),
-            enter.clone(),
-            enter,
-            typed("end"),
-        ];
-        let (mut app, ctx) = replay(Kind::PlainText, "a.txt", "start\n", events);
-        assert_eq!(app.text(), "start\nnew\n中文\n\nend");
-        assert_eq!(app.selection(), Selection::caret(app.text().len()));
-        assert_eq!(app.recovery_snapshot()().unwrap(), app.text().as_bytes());
-        let undo = shortcut(Key::Z, Modifiers::COMMAND);
-        frame(&mut app, &ctx, 900.0, vec![undo.clone(), undo]).drop_without_applying_deltas();
-        assert_eq!(app.text(), "start\nnew\n中文\n");
-        let redo = shortcut(Key::Y, Modifiers::COMMAND);
-        frame(&mut app, &ctx, 900.0, vec![redo.clone(), redo]).drop_without_applying_deltas();
-        assert_eq!(app.text(), "start\nnew\n中文\n\nend");
-    }
-
-    #[test]
-    fn coalesced_pairs_tabs_and_markdown_lists_use_the_live_caret() {
-        let enter = shortcut(Key::Enter, Modifiers::NONE);
-        let (code, _) = replay(
-            Kind::PlainText,
-            "a.rs",
-            "",
-            vec![
-                typed("f"),
-                typed("n"),
-                typed(" "),
-                typed("f"),
-                typed("("),
-                typed("x"),
-                typed(")"),
-                typed(";"),
-            ],
-        );
-        assert_eq!(code.text(), "fn f(x);");
-        let (list, _) = replay(
-            Kind::Markdown,
-            "a.md",
-            "- ",
-            vec![
-                typed("甲"),
-                enter.clone(),
-                typed("乙"),
-                enter.clone(),
-                enter.clone(),
-                typed("完"),
-            ],
-        );
-        assert_eq!(list.text(), "- 甲\n- 乙\n完");
-        let (plain, _) = replay(
-            Kind::PlainText,
-            "a.txt",
-            "",
-            vec![
-                typed("a"),
-                shortcut(Key::Tab, Modifiers::NONE),
-                typed("b"),
-                enter,
-                egui::Event::Paste("third\nfourth".into()),
-                shortcut(Key::Enter, Modifiers::SHIFT),
-            ],
-        );
-        let indent = if plain.indent == "\t" {
-            "\t".to_string()
-        } else {
-            " ".repeat(plain.indent.len() - 1)
-        };
-        assert_eq!(plain.text(), format!("a{indent}b\nthird\nfourth\n"));
-    }
-
-    #[test]
-    fn coalesced_input_does_not_depend_on_where_a_frame_ends() {
-        let enter = shortcut(Key::Enter, Modifiers::NONE);
-        let events = [
-            typed("f"),
-            typed("("),
-            typed("测试"),
-            typed(")"),
-            typed(";"),
-            enter.clone(),
-            typed("g"),
-            enter.clone(),
-            enter.clone(),
-            typed("end"),
-        ];
-        for cut in 0..=events.len() {
-            let (mut app, ctx) = replay(Kind::PlainText, "a.rs", "", events[..cut].to_vec());
-            frame(&mut app, &ctx, 900.0, events[cut..].to_vec()).drop_without_applying_deltas();
-            assert_eq!(app.text(), "f(测试);\ng\n\nend", "frame split at {cut}");
-            assert_eq!(app.selection(), Selection::caret(app.text().len()));
-        }
-        // The frame ends with no modifiers. Only the first Enter toggles the task.
-        let (app, _) = replay(
-            Kind::Markdown,
-            "a.md",
-            "- [ ] ",
-            vec![
-                typed("甲"),
-                shortcut(Key::Enter, Modifiers::COMMAND),
-                enter,
-                typed("乙"),
-            ],
-        );
-        assert_eq!(app.text(), "- [x] 甲\n- [ ] 乙");
-    }
-
-    #[test]
-    fn coalesced_cursor_input_and_ime_go_through_the_text_widget() {
-        let enter = shortcut(Key::Enter, Modifiers::NONE);
-        let (plain, _) = replay(
-            Kind::PlainText,
-            "a.txt",
-            "abc",
-            vec![
-                shortcut(Key::ArrowLeft, Modifiers::NONE),
-                typed("好"),
-                enter.clone(),
-                typed("x"),
-            ],
-        );
-        assert_eq!(plain.text(), "ab好\nxc");
-        let (plain, _) = replay(
-            Kind::PlainText,
-            "a.txt",
-            "abc",
-            vec![
-                shortcut(Key::Backspace, Modifiers::NONE),
-                enter.clone(),
-                typed("d"),
-            ],
-        );
-        assert_eq!(plain.text(), "ab\nd");
-        let (ime, _) = replay(
-            Kind::PlainText,
-            "a.txt",
-            "",
-            vec![
-                egui::Event::Ime(egui::ImeEvent::Preedit {
-                    text: "zhong".into(),
-                    active_range_chars: None,
-                }),
-                enter.clone(),
-                egui::Event::Ime(egui::ImeEvent::Commit("中".into())),
-                enter,
-                typed("文"),
-            ],
-        );
-        assert_eq!(ime.text(), "中\n文");
-    }
+    mod coalesced_input;
 
     #[test]
     fn decorations_near_the_viewport_match_a_full_scan_including_nested_markers() {
