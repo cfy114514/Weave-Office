@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Time validated CLI batches, including startup and opening the document.
+"""Time validated CLI operations, including startup and opening the document.
 
 Run the same workloads with one or two release executables. No input files,
 network, extra Python packages or running desktop session are needed.
@@ -80,9 +80,50 @@ def read_workloads(binary, root):
     yield "docx_10000_gets", "large.docx", queries, verify
 
 
-def measure(binaries, repeats, extended=False):
+def compare(name, binaries, repeats, sample):
+    # One warm-up per executable, then alternate who goes first.
+    timings = [[] for _ in binaries]
+    for trial in range(repeats + 1):
+        order = list(range(len(binaries)))
+        if trial % 2 == 0:
+            order.reverse()
+        for i in order:
+            elapsed = sample(binaries[i])
+            if trial:
+                timings[i].append(elapsed)
+    medians = [statistics.median(t) for t in timings]
+    result = dict(workload=name, samples_ms=timings, median_ms=medians)
+    if len(medians) == 2:
+        result["speedup"] = medians[0] / medians[1]
+    print(json.dumps(result), flush=True)
+
+
+def measure_save(binaries, root, repeats):
+    # Check actual writes as well as dry runs. Both releases understand
+    # these CRLF files. Reset and verify the entire document outside the timer.
+    path = root / "report.txt"
+    header = b"header\r\n"
+    line = b"x" * 1022 + b"\r\n"
+    for kib in (64, 1024, 8192):
+        tail = line * (kib - 1) + b"x" * (1024 - len(header))
+        source, expected = header + tail, b"edited\r\n" + tail
+
+        def save(binary):
+            path.write_bytes(source)
+            elapsed, _ = run(binary, root, "set", path.name, "/body/p[1]", "text=edited")
+            if path.read_bytes() != expected:
+                raise RuntimeError(f"save verification failed with {binary}")
+            return elapsed
+
+        compare(f"save_text_{kib}_kib", binaries, repeats, save)
+
+
+def measure(binaries, repeats, extended=False, save=False):
     with tempfile.TemporaryDirectory(prefix="weave-bench-") as directory:
         root = Path(directory)
+        if save:
+            measure_save(binaries, root, repeats)
+            return
         scenarios = workloads(binaries[0], root)
         if extended:
             scenarios.extend(read_workloads(binaries[0], root))
@@ -91,24 +132,15 @@ def measure(binaries, repeats, extended=False):
             argv = ("batch", filename, "--dry-run") if payload else ("view", filename, "text")
             src = root / filename
             before = src.read_bytes()
-            timings = [[] for _ in binaries]
-            for trial in range(repeats + 1):
-                # One warm-up per executable, then alternate who goes first.
-                order = list(range(len(binaries)))
-                if trial % 2 == 0:
-                    order.reverse()
-                for i in order:
-                    elapsed, data = run(binaries[i], root, *argv, stdin=payload)
-                    actual = data["results"] if payload else data
-                    if not validate(actual) or src.read_bytes() != before:
-                        raise RuntimeError(f"{name} verification failed with {binaries[i]}")
-                    if trial:
-                        timings[i].append(elapsed)
-            medians = [statistics.median(t) for t in timings]
-            result = dict(workload=name, samples_ms=timings, median_ms=medians)
-            if len(medians) == 2:
-                result["speedup"] = medians[0] / medians[1]
-            print(json.dumps(result), flush=True)
+
+            def query(binary):
+                elapsed, data = run(binary, root, *argv, stdin=payload)
+                actual = data["results"] if payload else data
+                if not validate(actual) or src.read_bytes() != before:
+                    raise RuntimeError(f"{name} verification failed with {binary}")
+                return elapsed
+
+            compare(name, binaries, repeats, query)
 
 
 if __name__ == "__main__":
@@ -116,8 +148,10 @@ if __name__ == "__main__":
     parser.add_argument("binary", type=Path, help="first (baseline) executable")
     parser.add_argument("candidate", nargs="?", type=Path)
     parser.add_argument("--repeats", type=int, default=7)
-    parser.add_argument("--extended", action="store_true", help="also check rectangular TSV and 10,000 paragraph lookups")
+    workloads_group = parser.add_mutually_exclusive_group()
+    workloads_group.add_argument("--extended", action="store_true", help="also check rectangular TSV and 10,000 paragraph lookups")
+    workloads_group.add_argument("--save", action="store_true", help="measure real in-place text saves only")
     args = parser.parse_args()
     if args.repeats < 1:
         parser.error("--repeats must be positive")
-    measure([p.resolve(strict=True) for p in [args.binary, args.candidate] if p], args.repeats, args.extended)
+    measure([p.resolve(strict=True) for p in [args.binary, args.candidate] if p], args.repeats, args.extended, args.save)
