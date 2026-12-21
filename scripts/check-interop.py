@@ -2,6 +2,8 @@
 
 Install python-docx, openpyxl, python-pptx, pypdf and reportlab in a virtual
 environment. Run python scripts/check-interop.py PATH_TO_WEAVE_OFFICE.
+Add --soffice PATH_TO_SOFFICE to render the edits with LibreOffice and
+round-trip them via OpenDocument, using a private LibreOffice profile.
 The release smoke test stays dependency-free. This suite uses synthetic data
 in a temporary directory, including for old binaries that may overwrite files.
 """
@@ -32,6 +34,7 @@ from reportlab.pdfgen import canvas
 
 class Documents(unittest.TestCase):
     binary: Path
+    soffice: Path | None = None
 
     def setUp(self):
         directory = tempfile.TemporaryDirectory()
@@ -68,6 +71,45 @@ class Documents(unittest.TestCase):
                 self.assertIsNone(package.testzip())
         return target
 
+    def office_round_trip(self, source):
+        """Exercise an independent rendering engine and import/export filters."""
+        before = source.read_bytes(), source.stat().st_mtime_ns
+        profile = (self.folder / "profile").as_uri()
+
+        def convert(path, extension):
+            # Separate destinations prevent overwriting the input or accepting stale output.
+            destination = self.folder / extension
+            destination.mkdir()
+            result = subprocess.run(
+                [
+                    self.soffice,
+                    "-env:UserInstallation=" + profile,
+                    "--headless", "--nologo", "--nodefault", "--norestore",
+                    "--convert-to", extension, "--outdir", destination, path,
+                ],
+                cwd=self.folder,
+                capture_output=True,
+                timeout=120,
+            )
+            output = destination / path.with_suffix("." + extension).name
+            # A filter failure can still give exit code zero.
+            self.assertTrue(
+                result.returncode == 0 and output.is_file() and output.stat().st_size > 0,
+                (output, result.returncode, result.stdout[-500:], result.stderr[-500:]),
+            )
+            return output
+
+        pdf = PdfReader(convert(source, "pdf"))
+        pages = [" ".join(p.extract_text().split()) for p in pdf.pages]
+        self.assertTrue(any(pages))
+        intermediate = {".docx": "odt", ".xlsx": "ods", ".pptx": "odp"}[source.suffix]
+        restored = convert(convert(source, intermediate), source.suffix[1:])
+        with ZipFile(restored) as package:
+            self.assertIsNone(package.testzip())
+        self.cli("view", restored, "text")
+        self.assertEqual((source.read_bytes(), source.stat().st_mtime_ns), before)
+        return restored, pages
+
     def test_word_delete_heading(self):
         path = self.folder / "报告 中文.docx"
         doc = Document()
@@ -82,7 +124,8 @@ class Documents(unittest.TestCase):
         doc.add_paragraph("正文二")
         doc.sections[0].footer.paragraphs[0].text = "保留页脚"
         doc.save(path)
-        read = Document(self.edited_copy(path, "remove", "/body/p[1]"))
+        result = self.edited_copy(path, "remove", "/body/p[1]")
+        read = Document(result)
         self.assertEqual([p.text for p in read.paragraphs], ["保留段落 Important", "第三节", "正文二"])
         first = read.paragraphs[0]
         self.assertEqual(first.style.name, "Normal")
@@ -93,6 +136,13 @@ class Documents(unittest.TestCase):
         self.assertEqual(read.tables[0].cell(1, 1).text, "表格")
         self.assertEqual(read.sections[0].footer.paragraphs[0].text, "保留页脚")
         self.assertEqual(read.paragraphs[1].style.name, "Heading 1")
+        if self.soffice:
+            restored, pages = self.office_round_trip(result)
+            self.assertIn("Important", " ".join(pages))
+            self.assertNotIn("Remove this", " ".join(pages))
+            doc = Document(restored)
+            self.assertEqual([p.text for p in doc.paragraphs], [p.text for p in read.paragraphs])
+            self.assertEqual(doc.tables[0].cell(1, 1).text, "表格")
 
     def test_workbook_formula_and_formatting(self):
         path = self.folder / "财务 中文.xlsx"
@@ -147,6 +197,16 @@ class Documents(unittest.TestCase):
         self.assertEqual(s.freeze_panes, "B2")
         self.assertEqual(len(s.data_validations.dataValidation), 1)
         self.assertEqual(s.tables["Budget_2026"].ref, "A1:D3")
+        if self.soffice:
+            restored, pages = self.office_round_trip(result)
+            sheet = load_workbook(restored, data_only=True).worksheets[0]
+            self.assertEqual(
+                [[c.value for c in row] for row in sheet["B2:D3"]],
+                [[760, 688, 72], [825, 701, 124]],
+            )
+            self.assertEqual(load_workbook(restored).worksheets[0]["D3"].value, "=B3-C3")
+            for value in ("72", "124"):
+                self.assertIn(value, " ".join(pages))
 
     def test_slide_local_shape_id(self):
         path = self.folder / "发布 说明.pptx"
@@ -163,12 +223,22 @@ class Documents(unittest.TestCase):
         address = "/slide[2]/shape[1]"
         detail = self.cli("get", path, address)["detail"]
         self.assertEqual(detail["text"]["paragraphs"][0]["runs"][0]["text"], "第二页")
-        read = Presentation(self.edited_copy(path, "set", address, "text=After 修改"))
+        result = self.edited_copy(path, "set", address, "text=After 修改")
+        read = Presentation(result)
         self.assertEqual(
             [[shape.text for shape in s.shapes if shape.has_text_frame] for s in read.slides],
             [["Before", "Subtitle 子标题"], ["After 修改"]],
         )
         self.assertIn("自己的备注", read.slides[0].notes_slide.notes_text_frame.text)
+        if self.soffice:
+            restored, pages = self.office_round_trip(result)
+            self.assertEqual(len(pages), 2)
+            self.assertIn("Before", pages[0])
+            self.assertIn("After", pages[1])
+            slides = Presentation(restored).slides
+            self.assertEqual(len(slides), 2)
+            for slide, expected in zip(slides, ("Before", "After 修改")):
+                self.assertIn(expected, [s.text for s in slide.shapes if s.has_text_frame])
 
     def test_pdf_single_page_rotation(self):
         path = self.folder / "多页 合同.pdf"
@@ -200,6 +270,16 @@ class Documents(unittest.TestCase):
         self.assertTrue(sheet["A2"].font.bold)
         self.assertEqual(sheet["B2"].value, "=K1*2")
         self.assertEqual(load_workbook(path, data_only=True).active["B2"].value, 247.5)
+        if self.soffice:
+            restored, _ = self.office_round_trip(path)
+            # Calc may store a boolean as =TRUE(). Its cached value must still be a boolean.
+            values = load_workbook(restored, data_only=True).active
+            self.assertEqual([c.value for c in values[1]], row)
+            self.assertIs(values["J1"].value, True)
+            self.assertEqual(values["B2"].value, 247.5)
+            for cell, source in zip(load_workbook(restored).active[1], row):
+                if isinstance(source, str):
+                    self.assertEqual(cell.data_type, "s", cell.coordinate)
 
     def test_cli_boundaries(self):
         path = self.folder / "budget.xlsx"
@@ -263,5 +343,9 @@ class Documents(unittest.TestCase):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("executable", type=Path)
-    Documents.binary = parser.parse_args().executable.resolve(strict=True)
+    parser.add_argument("--soffice", type=Path, help="also render and convert using LibreOffice")
+    args = parser.parse_args()
+    Documents.binary = args.executable.resolve(strict=True)
+    if args.soffice:
+        Documents.soffice = args.soffice.resolve(strict=True)
     unittest.main(argv=["check-interop"], verbosity=2)
