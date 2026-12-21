@@ -210,6 +210,7 @@ fn a_failed_copy_is_retried_after_the_interval_without_more_input() {
     run.flush();
     assert_eq!(run.take_errors(), ["draft: full"]);
     assert_eq!(run.due(id, true, now, now), Err(Some(INTERVAL)));
+    assert_eq!(run.failures().collect::<Vec<_>>(), ["draft: full"]);
     assert_eq!(run.due(id, true, now + INTERVAL, now), Ok(()));
     run.copy(
         id,
@@ -222,9 +223,37 @@ fn a_failed_copy_is_retried_after_the_interval_without_more_input() {
     run.flush();
     assert!(run.take_errors().is_empty());
     assert_eq!(run.due(id, true, now + 2 * INTERVAL, now), Err(None));
+    assert!(run.failures().next().is_none());
     run.crash();
     let next = Recovery::open(root.path()).unwrap();
     assert_eq!(std::fs::read(&next.found()[0].file).unwrap(), b"retry");
+}
+
+#[test]
+fn recovery_failures_follow_only_the_affected_dirty_tabs() {
+    let root = tempfile::tempdir().unwrap();
+    let ids = tabs(2);
+    let now = Instant::now();
+    let mut run = Recovery::open(root.path()).unwrap();
+    for (id, name) in ids.iter().zip(["one", "two"]) {
+        run.copy(
+            *id,
+            DocumentKind::Text,
+            name,
+            None,
+            Box::new(|| Err("no space".into())),
+            now,
+        );
+    }
+    run.flush();
+    for &id in &ids {
+        assert_eq!(run.due(id, true, now, now), Err(Some(INTERVAL)));
+    }
+    assert_eq!(run.failures().count(), 2);
+    assert_eq!(run.due(ids[0], false, now, now), Err(None));
+    assert_eq!(run.failures().collect::<Vec<_>>(), ["two: no space"]);
+    run.retain(&[]);
+    assert!(run.failures().next().is_none());
 }
 
 #[test]

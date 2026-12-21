@@ -134,6 +134,13 @@ pub fn tr(text: &str) -> &str {
         "另存副本" => "Save a Copy",
         "{stem} - 副本" => "{stem} - Copy",
         "恢复未保存的文档？" => "Recover unsaved documents?",
+        "自动恢复不可用，请及时手动保存。" => {
+            "Auto recovery is off. Save your work manually."
+        }
+        "恢复副本写入失败，请及时手动保存。" => {
+            "Could not update recovery copies. Save your work manually."
+        }
+        "查看详情" => "Details",
         "恢复副本不会改动原件。未勾选的副本下次启动时再提醒。" => {
             "Recovery opens unsaved copies and leaves the originals alone. Unchecked copies will be offered again next time."
         }

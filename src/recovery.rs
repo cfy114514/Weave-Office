@@ -88,7 +88,7 @@ enum Task {
         tab: u64,
         manifest: Manifest,
         snapshot: Snapshot,
-        completed: mpsc::Sender<bool>,
+        completed: mpsc::Sender<Result<(), String>>,
     },
     Remove(u64, DocumentKind),
     Flush(mpsc::Sender<()>),
@@ -103,7 +103,9 @@ struct TabState {
     touched: bool,
     /// At most one autosave snapshot per tab waits on the worker. A late
     /// result for a closed or replaced tab is dropped with its receiver.
-    pending: Option<mpsc::Receiver<bool>>,
+    pending: Option<mpsc::Receiver<Result<(), String>>>,
+    /// Keep the last failure visible until a retry succeeds or the tab is saved or closed.
+    failure: Option<String>,
     /// When a copy was last submitted. None until the first attempt.
     last: Option<Instant>,
 }
@@ -301,10 +303,13 @@ impl Recovery {
             match pending.try_recv() {
                 // A busy disk or a slow serializer can take longer than the
                 // interval. Keep checking without cloning another document.
-                Err(mpsc::TryRecvError::Empty) => return Err(Some(interval_left.max(IDLE))),
-                Ok(true) => {}
-                Ok(false) | Err(mpsc::TryRecvError::Disconnected) => state.touched = true,
+                Err(mpsc::TryRecvError::Empty) => return Err(Some(IDLE)),
+                Ok(result) => state.failure = result.err(),
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    state.failure = Some("recovery worker stopped".into());
+                }
             }
+            state.touched |= state.failure.is_some();
             state.pending = None;
         }
         if state.last.is_some() && !state.touched {
@@ -353,9 +358,9 @@ impl Recovery {
         {
             state.pending = None;
             state.touched = true;
-            let _ = self
-                .report
-                .send(format!("{title}: recovery worker stopped"));
+            let error = format!("{title}: recovery worker stopped");
+            let _ = self.report.send(error.clone());
+            state.failure = Some(error);
         }
     }
 
@@ -386,6 +391,11 @@ impl Recovery {
     /// Errors the recovery thread met since the last call.
     pub fn take_errors(&self) -> Vec<String> {
         self.errors.try_iter().collect()
+    }
+
+    /// Draining the log must not dismiss an unresolved write error in the UI.
+    pub(crate) fn failures(&self) -> impl Iterator<Item = &str> {
+        self.tabs.values().filter_map(|tab| tab.failure.as_deref())
     }
 
     /// Wait until every copy and removal asked for so far is on disk.
@@ -471,10 +481,11 @@ fn work(dir: &Path, tasks: mpsc::Receiver<Task>, errors: mpsc::Sender<String>) {
                     written.insert(tab, hash);
                     Ok(())
                 });
-                let _ = completed.send(result.is_ok());
-                if let Err(error) = result {
-                    let _ = errors.send(format!("{}: {error}", manifest.title));
+                let result = result.map_err(|error| format!("{}: {error}", manifest.title));
+                if let Err(error) = &result {
+                    let _ = errors.send(error.clone());
                 }
+                let _ = completed.send(result);
             }
             Task::Remove(tab, kind) => {
                 written.remove(&tab);

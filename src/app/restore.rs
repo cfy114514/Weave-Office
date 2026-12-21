@@ -18,6 +18,49 @@ enum Choice {
 }
 
 impl WeaveApp {
+    /// A failed recovery write is unrelated to an explicit save. Keep the
+    /// editor usable and never take focus or replace a pending save prompt.
+    pub(super) fn show_recovery_warning(&mut self, ui: &mut egui::Ui) {
+        let (message, detail) = if let Some(error) = &self.recovery_unavailable {
+            (tr("自动恢复不可用，请及时手动保存。"), error.as_str())
+        } else if let Some(error) = self.recovery.as_ref().and_then(|run| run.failures().next()) {
+            (tr("恢复副本写入失败，请及时手动保存。"), error)
+        } else {
+            return;
+        };
+        let tint = if ui.visuals().dark_mode {
+            Color32::from_rgb(70, 53, 26)
+        } else {
+            Color32::from_rgb(255, 243, 211)
+        };
+        let enabled = !self.host_dialog_open() && !self.editor_blocks_host_navigation();
+        let mut details = false;
+        egui::Panel::bottom("weave-recovery-warning")
+            .exact_size(32.0)
+            .frame(
+                egui::Frame::NONE
+                    .fill(tint)
+                    .inner_margin(egui::Margin::symmetric(10, 4)),
+            )
+            .show(ui, |ui| {
+                ui.set_style(crate::theme::style(ui.ctx()));
+                ui.horizontal_centered(|ui| {
+                    details = ui
+                        .add_enabled(enabled, egui::Button::new(tr("查看详情")))
+                        .clicked();
+                    ui.add(egui::Label::new(message).truncate())
+                        .on_hover_text(detail);
+                });
+            });
+        if details {
+            let errors = match &self.recovery {
+                Some(run) => run.failures().collect::<Vec<_>>().join("\n"),
+                None => detail.to_owned(),
+            };
+            self.error = Some(format!("{message}\n\n{errors}"));
+        }
+    }
+
     pub(super) fn show_recovery(&mut self, ctx: &egui::Context) {
         let (Some(recovery), Some(prompt)) = (&mut self.recovery, &mut self.restore_prompt) else {
             return;
@@ -280,6 +323,42 @@ fn draft_row(ui: &mut egui::Ui, meta: &Manifest, mut selected: Option<&mut bool>
 mod tests {
     use super::*;
     use crate::{app::tests::test_app, recovery::Recovery};
+
+    #[test]
+    fn unavailable_recovery_is_visible_without_opening_a_modal() {
+        let root = tempfile::tempdir().unwrap();
+        let file = root.path().join("personal.txt");
+        std::fs::write(&file, "unchanged").unwrap();
+        let mut app = test_app(Host::default());
+        let ctx = egui::Context::default();
+        let remaining_height = |app: &mut WeaveApp| {
+            let mut height = 0.0;
+            ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        vec2(800.0, 550.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    app.show_recovery_warning(ui);
+                    height = ui.available_height();
+                },
+            )
+            .drop_without_applying_deltas();
+            height
+        };
+        let baseline = remaining_height(&mut app);
+        app.enable_recovery_in(&file);
+        assert!(app.recovery_unavailable.is_some());
+        assert!(remaining_height(&mut app) < baseline);
+        assert!(!app.host_dialog_open());
+        app.enable_recovery_in(root.path());
+        assert!(app.recovery_unavailable.is_none());
+        assert_eq!(remaining_height(&mut app), baseline);
+        assert_eq!(std::fs::read_to_string(file).unwrap(), "unchanged");
+    }
 
     fn crashed(root: &Path, count: usize) -> WeaveApp {
         let mut workspace = weave_workspace::Workspace::default();

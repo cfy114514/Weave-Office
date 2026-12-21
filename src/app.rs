@@ -106,6 +106,9 @@ pub struct WeaveApp {
     save_conflict: Option<crate::host::SaveConflict>,
     /// Automatic recovery, when this run keeps copies of unsaved documents.
     recovery: Option<crate::recovery::Recovery>,
+    /// A requested recovery directory failed to initialize. Tests and
+    /// startup checks can also run without recovery, without this warning.
+    recovery_unavailable: Option<String>,
     /// Asking whether to reopen what a crashed run left.
     restore_prompt: Option<restore::Prompt>,
     /// The last keyboard or pointer press: copies wait until the person pauses.
@@ -177,6 +180,7 @@ impl WeaveApp {
             close_prompt: None,
             save_conflict: None,
             recovery: None,
+            recovery_unavailable: None,
             restore_prompt: None,
             last_input: std::time::Instant::now(),
             close_focus: None,
@@ -213,10 +217,16 @@ impl WeaveApp {
     fn install_recovery(&mut self, result: std::io::Result<crate::recovery::Recovery>) {
         match result {
             Ok(recovery) => {
+                self.recovery_unavailable = None;
                 self.restore_prompt = restore::Prompt::new(recovery.found().len());
                 self.recovery = Some(recovery);
             }
-            Err(error) => eprintln!("automatic recovery is off: {error}"),
+            Err(error) => {
+                eprintln!("automatic recovery: {error}");
+                if self.recovery.is_none() {
+                    self.recovery_unavailable = Some(error.to_string());
+                }
+            }
         }
     }
     /// Copy each unsaved document the person has changed since its last copy, once they pause.
@@ -225,6 +235,7 @@ impl WeaveApp {
             return;
         };
         let now = std::time::Instant::now();
+        let failures = recovery.failures().count();
         recovery.retain_open(|id| self.host.documents.contains_key(&id));
         let mut wake: Option<std::time::Duration> = None;
         for tab in self.host.workspace.tabs() {
@@ -240,9 +251,9 @@ impl WeaveApp {
                         .unwrap_or_else(|error| Box::new(move || Err(error)));
                     let origin = tab.path.as_deref().or(document.origin.as_deref());
                     recovery.copy(id, tab.kind, &tab.title, origin, snapshot, now);
-                    // Give failed writes a chance to retry even if the user stays idle.
-                    let retry = crate::recovery::INTERVAL;
-                    wake = Some(wake.map_or(retry, |w| w.min(retry)));
+                    // Surface failures promptly, without shortening the retry interval.
+                    let check = crate::recovery::IDLE;
+                    wake = Some(wake.map_or(check, |w| w.min(check)));
                 }
                 Err(Some(wait)) => wake = Some(wake.map_or(wait, |w| w.min(wait))),
                 Err(None) => {}
@@ -250,6 +261,9 @@ impl WeaveApp {
         }
         for error in recovery.take_errors() {
             eprintln!("automatic recovery: {error}");
+        }
+        if recovery.failures().count() != failures {
+            ctx.request_repaint();
         }
         if let Some(wait) = wake {
             ctx.request_repaint_after(wait);
@@ -2170,6 +2184,7 @@ impl eframe::App for WeaveApp {
         frame.set_traffic_lights_position(&ctx, bar.y_range(), bar.left() + 12.0);
         #[cfg(not(target_os = "macos"))]
         let _ = (frame, bar);
+        self.show_recovery_warning(ui);
         let blocked = self.host_dialog_open();
         let mut row_commands = Vec::new();
         ui.add_enabled_ui(!self.blocking_dialog_open(), |ui| {
@@ -3891,6 +3906,7 @@ mod tests {
             close_prompt: None,
             save_conflict: None,
             recovery: None,
+            recovery_unavailable: None,
             restore_prompt: None,
             last_input: std::time::Instant::now(),
             close_focus: None,
