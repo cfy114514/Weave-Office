@@ -229,7 +229,39 @@ jobs:
             if (Test-Path -LiteralPath $notice.FullName) { throw "Stale notice $($notice.FullName)" }
           }
 
-      - name: Render a Windows x64 window and check the first-run settings
+      - name: Upgrade the official v0.1.5 x64 installation in place
+        if: matrix.arch == 'x64' && github.repository == 'cfy114514/Weave-Office'
+        shell: pwsh
+        run: |
+          $previous = Join-Path $env:RUNNER_TEMP 'previous-setup.exe'
+          $url = 'https://github.com/cfy114514/Weave-Office/releases/download/v0.1.5/WeaveOffice-0.1.5-windows-x64-setup.exe'
+          Invoke-WebRequest -Uri $url -OutFile $previous -MaximumRetryCount 3 -RetryIntervalSec 3
+          $expected = 'bc365a0aa4d23e1e760b51c97d70c1716448ac7b3e992735dcff8ccf0f1b5cb2'
+          if ((Get-FileHash $previous).Hash -ne $expected) { throw 'Unexpected v0.1.5 installer' }
+          $installer = Get-Item "$env:RUNNER_TEMP\packages\*.exe"
+          $reference = Get-Item "$env:RUNNER_TEMP\Unpacked Weave Office\*-windows-x64\weave-office.exe"
+          $dir = "$env:LOCALAPPDATA\Programs\Weave Office"
+          $app = Join-Path $dir 'weave-office.exe'
+          $kept = "$dir\licenses\weave-document-fonts\个人记录.txt"
+          $keptHash = (Get-FileHash -LiteralPath $kept).Hash
+          $old = Start-Process $previous -ArgumentList '/S' -Wait -PassThru
+          $oldHash = '53eda0079853fdc77b3f2bf51a8ce3a1a913220ea160ee9c0d9a4a1056e73711'
+          if ($old.ExitCode -ne 0 -or (Get-FileHash $app).Hash -ne $oldHash) {
+            throw 'Could not install v0.1.5 for upgrade'
+          }
+          $upgrade = Start-Process $installer.FullName -ArgumentList '/S' -Wait -PassThru
+          if ($upgrade.ExitCode -ne 0 -or (Get-FileHash $app).Hash -ne (Get-FileHash $reference.FullName).Hash -or
+              (Get-FileHash -LiteralPath $kept).Hash -ne $keptHash) {
+            throw 'Upgrade failed or changed personal files'
+          }
+          python scripts/smoke-release.py "$app"
+          if ($LASTEXITCODE -ne 0) { throw 'Upgraded application checks failed' }
+          $remove = Start-Process "$dir\Uninstall.exe" -ArgumentList @('/S', "_?=$dir") -Wait -PassThru
+          if ($remove.ExitCode -ne 0 -or (Test-Path $app) -or (Get-FileHash -LiteralPath $kept).Hash -ne $keptHash) {
+            throw 'Upgraded uninstaller failed or changed personal files'
+          }
+
+      - name: Render Windows x64 windows and check new and migrated profiles
         if: matrix.arch == 'x64'
         shell: pwsh
         timeout-minutes: 6
@@ -248,16 +280,31 @@ jobs:
           $app = Join-Path $stage.FullName 'weave-office.exe'
           Copy-Item -LiteralPath $standalone.FullName -Destination $app
           $env:GALLIUM_DRIVER = 'llvmpipe'
-          $env:LOCALAPPDATA = Join-Path $stage.FullName '测试用户'
-          $process = Start-Process $app -ArgumentList '--smoke-startup' -WorkingDirectory $stage.FullName -PassThru
-          if (!$process.WaitForExit(90000)) {
-            $process.Kill($true)
-            throw 'Window did not close after rendering three frames'
+          function Invoke-WindowCheck {
+            $process = Start-Process $app -ArgumentList '--smoke-startup' -WorkingDirectory $stage.FullName -PassThru
+            if (!$process.WaitForExit(90000)) {
+              $process.Kill($true)
+              throw 'Window did not close after rendering three frames'
+            }
+            if ($process.ExitCode -ne 0) { throw "Window startup failed with code $($process.ExitCode)" }
+            Get-Content -Raw -LiteralPath "$env:LOCALAPPDATA\Weave Office\settings.json" | ConvertFrom-Json
           }
-          if ($process.ExitCode -ne 0) { throw "Window startup failed with code $($process.ExitCode)" }
-          $settings = Get-Content -Raw -LiteralPath "$env:LOCALAPPDATA\Weave Office\settings.json" | ConvertFrom-Json
+          $env:LOCALAPPDATA = Join-Path $stage.FullName '测试用户'
+          $settings = Invoke-WindowCheck
           if ($settings.scale -le 0 -or !$settings.theme -or !$settings.language) {
             throw 'Window did not write valid settings'
+          }
+          $env:LOCALAPPDATA = Join-Path $stage.FullName '迁移用户'
+          $env:HOME = Join-Path $stage.FullName '旧配置'
+          $old = Join-Path $env:HOME 'Library\Application Support\Weave Office'
+          New-Item -ItemType Directory -Path $old -Force | Out-Null
+          $legacy = Join-Path $old 'settings.json'
+          [System.IO.File]::WriteAllText($legacy, '{"theme":"dark","scale":1.25}')
+          $legacyHash = (Get-FileHash -LiteralPath $legacy).Hash
+          $migrated = Invoke-WindowCheck
+          if ($migrated.scale -ne 1.25 -or $migrated.theme -ne 'dark' -or
+              (Get-FileHash -LiteralPath $legacy).Hash -ne $legacyHash) {
+            throw 'Settings migration failed or changed the legacy file'
           }
 
   attach:
