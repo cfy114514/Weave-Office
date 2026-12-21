@@ -117,7 +117,8 @@ def main() -> None:
     run("cargo", "fetch", "--locked")
     if os.name == "nt":
         script("build-windows-app.py", "--inputs", work / "inputs", "--target-dir",
-               work / "target", "--output", output, "--arch", args.arch, "--offline")
+               work / "target", "--output", output, "--arch", args.arch, "--offline",
+               *(["--test-host"] if args.arch == "x64" else []))
     elif sys.platform == "darwin":
         cpu = "arm64" if args.arch == "arm64" else "x86_64"
         target = "aarch64-apple-darwin" if args.arch == "arm64" else "x86_64-apple-darwin"

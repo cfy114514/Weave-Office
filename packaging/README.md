@@ -12,14 +12,32 @@ To test packaging, choose **Actions → Build installers → Run workflow**. Lea
 `attach_to_draft` unchecked to keep the files in the run's artifacts for seven days.
 Each Windows installer is downloaded to a fresh runner. Windows Server runs the x64 and
 x86 installers, and Windows 11 on ARM runs the ARM64 installer. The tests install the
-application, create a DOCX, check its ZIP entries, uninstall the application and check
-that the document is unchanged. Both macOS jobs mount the disk image read-only, verify the
+application, create a DOCX, check its ZIP entries, then reinstall and uninstall.
+They check that the document and a separate user file under the installation directory
+survive, and that bundled notices are removed. The Windows build generates the list
+of notices to uninstall directly from the files staged for that package.
+Both macOS jobs mount the disk image read-only, verify the
 ad-hoc signature and create a DOCX. The Linux jobs extract the archive, create a DOCX
 and check graphical startup under a virtual display. Each Linux and macOS build runs on
 the corresponding CPU architecture.
 
-To prepare a release, first create an empty draft named `v<version>` with its target set
-to the full commit SHA at the head of the default branch. Run the workflow from that branch
+Before packaging Windows x64, the build also runs the desktop save tests,
+`host_integration` and `hosted_views` in release mode on Windows. They include a
+Windows sharing violation test covering all seven editors, conflict and retry
+checks, and rendering with accessibility enabled in an in-memory egui context.
+For local Windows x64 builds, pass `--test-host` to `scripts/build-windows-app.py`.
+
+Each platform runs [the same file checks](../scripts/smoke-release.py) against
+the installed, mounted or extracted executable. These check redirected UTF-8 JSON,
+spreadsheet cell coordinates in the saved XML, sparse data up to XFD1048576,
+failed batches, UTF-16 text edits,
+paragraph styles, presentation XML, PDF creation and failed export rollback.
+Run them locally with `python3 scripts/smoke-release.py PATH_TO_WEAVE_OFFICE`.
+
+To prepare a release, create a draft named `v<version>` with its target set
+to the full commit SHA at the head of the default branch. Fill in the release notes
+and leave the assets empty. Check the body on GitHub. The upload job rejects blank
+notes and file placeholders beginning with `@`. Run the workflow from that branch
 with `attach_to_draft` checked. After all checks pass, a separate job verifies the draft
 target and uploads the seven packages and `SHA256SUMS.txt`. It cannot replace existing assets
 or publish a release. Review the checksums, signing status and platform limitations before

@@ -103,6 +103,7 @@ jobs:
           app="$volume/Weave Office.app"
           codesign --verify --deep --strict "$app"
           "$app/Contents/MacOS/weave-office" --version
+          python "$GITHUB_WORKSPACE/scripts/smoke-release.py" "$app/Contents/MacOS/weave-office"
           "$app/Contents/MacOS/weave-office" create example.docx
           unzip -tq example.docx
       - name: Check the extracted Linux package
@@ -113,6 +114,7 @@ jobs:
           cd "$RUNNER_TEMP"
           tar -xzf packages/*.tar.gz
           WeaveOffice-*/weave-office --version
+          python "$GITHUB_WORKSPACE/scripts/smoke-release.py" WeaveOffice-*/weave-office
           WeaveOffice-*/weave-office create example.docx
           unzip -tq example.docx
           timeout 90s xvfb-run -a WeaveOffice-*/weave-office --smoke-startup
@@ -137,11 +139,20 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 15
     steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts/smoke-release.py
+          sparse-checkout-cone-mode: false
+      - uses: actions/setup-python@ece7cb06caefa5fff74198d8649806c4678c61a1 # v6
+        with:
+          python-version: '3.12'
+          architecture: x64
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: package-windows-${{ matrix.arch }}
           path: ${{ runner.temp }}/packages
-      - name: Install, check document and spreadsheet output, and uninstall
+      - name: Install, verify file output, reinstall and uninstall
         shell: pwsh
         run: |
           $installer = Get-Item "$env:RUNNER_TEMP\packages\*.exe"
@@ -158,6 +169,8 @@ jobs:
             }
           }
           if (!(Test-Path "$dir\licenses\WEAVE-OFFICE-LICENSE.txt")) { throw "Missing licenses" }
+          python scripts/smoke-release.py "$app"
+          if ($LASTEXITCODE -ne 0) { throw "Installed application checks failed" }
           Invoke-WeaveCli -Arguments @('create', ('"' + $doc + '"'))
           $zip = [System.IO.Compression.ZipFile]::OpenRead($doc)
           try {
@@ -177,9 +190,23 @@ jobs:
           Invoke-WeaveCli -Arguments @('export', 'note.pdf', 'result.csv') -ExpectedExit 1
           if ((Get-FileHash $csv).Hash -ne $csvHash) { throw "Failed export changed the CSV" }
           $hash = (Get-FileHash $doc).Hash
+          $notices = @(Get-ChildItem -LiteralPath "$dir\licenses" -File -Recurse)
+          $kept = "$dir\licenses\weave-document-fonts\个人记录.txt"
+          [System.IO.File]::WriteAllText($kept, 'Keep this file 个人记录')
+          $keptHash = (Get-FileHash -LiteralPath $kept).Hash
+          $appHash = (Get-FileHash -LiteralPath $app).Hash
+          $process = Start-Process $installer.FullName -ArgumentList '/S' -Wait -PassThru
+          if ($process.ExitCode -ne 0 -or (Get-FileHash -LiteralPath $app).Hash -ne $appHash -or
+              (Get-FileHash -LiteralPath $kept).Hash -ne $keptHash) {
+            throw "Reinstallation failed or changed unrelated files"
+          }
           $process = Start-Process "$dir\Uninstall.exe" -ArgumentList @('/S', "_?=$dir") -Wait -PassThru
-          if ($process.ExitCode -ne 0 -or (Test-Path $app) -or (Get-FileHash $doc).Hash -ne $hash) {
-            throw "Uninstall failed or changed the document"
+          if ($process.ExitCode -ne 0 -or (Test-Path $app) -or (Get-FileHash $doc).Hash -ne $hash -or
+              (Get-FileHash -LiteralPath $kept).Hash -ne $keptHash) {
+            throw "Uninstall failed or changed personal files"
+          }
+          foreach ($notice in $notices) {
+            if (Test-Path -LiteralPath $notice.FullName) { throw "Stale notice $($notice.FullName)" }
           }
 
   attach:
@@ -213,6 +240,8 @@ jobs:
             [[ -s "$file" && -f "$file" && ! -L "$file" ]]
           done
           sha256sum "${files[@]}" > SHA256SUMS.txt
-          gh release view "v$version" --json isDraft,targetCommitish |
-            jq -e --arg sha "$GITHUB_SHA" '.isDraft and .targetCommitish == $sha'
+          gh release view "v$version" --json isDraft,targetCommitish,body |
+            jq -e --arg sha "$GITHUB_SHA" '
+              .isDraft and .targetCommitish == $sha and
+              (.body | test("[^[:space:]]") and (test("^[[:space:]]*@") | not))'
           gh release upload "v$version" "${files[@]}" SHA256SUMS.txt

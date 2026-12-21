@@ -43,6 +43,28 @@ def verify_pe(executable: Path, machine: int) -> None:
             raise ValueError(f"missing Windows resources: {executable}")
 
 
+def write_license_removal(stage: Path) -> None:
+    """Embed an allowlist in the uninstaller, independent of the installed files."""
+    root = stage / "licenses"
+    files = []
+    folders = [root]
+    for path in sorted(root.rglob("*")):
+        if path.is_symlink() or not (path.is_dir() or path.is_file()):
+            raise ValueError(f"unexpected license entry: {path}")
+        # Only literal names may become NSIS commands, never glob patterns,
+        # variable expansions, or additional instructions.
+        if any(ch in path.name for ch in '$"*?<>:|\\\r\n'):
+            raise ValueError(f"unsupported license name: {path.name!r}")
+        (folders if path.is_dir() else files).append(path)
+    if not files:
+        raise ValueError("no license notices staged")
+    with (stage / "uninstall-licenses.nsh").open("w", encoding="utf-8-sig") as script:
+        for action, entries in [("Delete", files), ("RMDir", reversed(folders))]:
+            for entry in entries:
+                relative = "\\".join(entry.relative_to(stage).parts)
+                print(f'{action} "$INSTDIR\\{relative}"', file=script)
+
+
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--inputs", type=Path, required=True, help="verified external font and translation inputs")
@@ -50,10 +72,14 @@ def main() -> None:
     parser.add_argument("--target-dir", type=Path, required=True)
     parser.add_argument("--arch", choices=TARGETS, nargs="+", default=list(TARGETS))
     parser.add_argument("--offline", action="store_true")
+    parser.add_argument("--test-host", action="store_true",
+                        help="test the Windows x64 desktop editors before packaging")
     parser.add_argument("--jobs", type=int, default=3)
     parser.add_argument("--sign-command", default=os.environ.get("WEAVE_WINDOWS_SIGN_COMMAND"),
                         help='JSON signing command: {"cmd": "...", "args": ["...", "%%1"]}')
     args = parser.parse_args()
+    if args.test_host and (os.name != "nt" or "x64" not in args.arch):
+        parser.error("--test-host needs a native Windows build including x64")
     signing = json.loads(args.sign_command) if args.sign_command else None
     if signing is not None and not (
         isinstance(signing, dict) and isinstance(signing.get("cmd"), str)
@@ -106,13 +132,20 @@ def main() -> None:
             for name in ("CFLAGS_i686-pc-windows-msvc", "CXXFLAGS_i686-pc-windows-msvc"):
                 build_env[name] = (build_env.get(name, "") + " /clang:-msse2").strip()
         cargo = ["cargo"] if os.name == "nt" else ["cargo", "xwin"]
-        command = [*cargo, "build", "--locked", "--release", "--package", "weave-office",
-                   "--bin", "weave-office", "--target", triple, "--jobs", str(args.jobs)]
+        options = ["--locked", "--release", "--package", "weave-office",
+                   "--target", triple, "--jobs", str(args.jobs)]
         if args.offline:
-            command.append("--offline")
-        subprocess.run(command, cwd=ROOT, env=build_env, check=True)
+            options.append("--offline")
+        subprocess.run([*cargo, "build", *options, "--bin", "weave-office"],
+                       cwd=ROOT, env=build_env, check=True)
         executable = target_dir / triple / "release" / "weave-office.exe"
         verify_pe(executable, machine)
+        if args.test_host and arch == "x64":
+            test_env = dict(build_env, PDFCRAFT_SYSTEM_FONTS="0", RUST_TEST_THREADS="2")
+            for tests in (["--lib", "host::save::tests::"],
+                          ["--test", "host_integration", "--test", "hosted_views"]):
+                subprocess.run([*cargo, "test", *options, *tests],
+                               cwd=ROOT, env=test_env, check=True)
         if signing:
             subprocess.run([signing["cmd"], *[arg.replace("%1", str(executable))
                                              for arg in signing["args"]]], check=True)
@@ -124,6 +157,7 @@ def main() -> None:
             bundle["copy_font_notices"](licenses, inputs / "craft-fonts")
             bundle["copy_document_font_notice"](licenses, inputs / "weave-document-fonts")
             bundle["copy_i18n_notices"](licenses, inputs / "craft-i18n")
+            write_license_removal(stage)
             installer = output / f"WeaveOffice-{version}-windows-{arch}-setup.exe"
             definitions = {
                 "VERSION": version, "ARCH": arch, "STAGE": stage, "OUTPUT": installer,
