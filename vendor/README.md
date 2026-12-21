@@ -39,7 +39,7 @@ Upstream source licenses are MIT OR Apache-2.0; individual third-party assets an
 - 复用四种专业引擎，逐项统一可共享的应用级服务。不要启动上游的四个独立桌面程序，也不要恢复它们各自争夺窗口、全局设置、文件面板或退出事件的行为。
 - 本地补丁不仅在 `hosted.rs`，还涉及字体、主题、文件请求、剪贴板、渲染、模态操作边界等位置。下文列出关键契约，但不是完整逐文件 diff；升级前应以固定快照为基线检查整个 vendor 子树并保留本地修改。
 - 各 ui-egui 的默认 feature 面向独立 App：`updater`（上游自动更新）以及 WordCraft/PdfCraft 的 `all-locales`（全部界面语言）。根清单对四个编辑器关闭默认 feature，新增上游 feature 时要确认宿主是否需要。`vendor/pdfcraft/vendor/vello_{cpu,common}` 是带 PdfCraft 补丁的 0.2.0，经根 patch 作用于所有渲染方。
-- 字体字节已单份共享，字体发现/缓存尚未统一；保存入口已统一，可靠落盘尚未统一；宿主自动保存和异常恢复尚未接上。不要再次写成“底层已经全部合并”。
+- 宿主管理桌面保存和崩溃恢复。升级上游时请同时复核 [保存检查](../src/host/save.rs)、[恢复副本](../src/recovery.rs)和各编辑器的保存点，确保写入失败后编辑状态仍可重试。字体、剪贴板和编辑历史仍有各自的引擎逻辑。
 - 构建产物和大型输入留在外置盘。常规验证使用 `python3 scripts/cargo.py test -p weave-office --lib --test shared_fonts --test hosted_views --test paint_continuity --test external_interop --locked --offline -j 3`，按实际改动选择测试；打包方法见 [macOS 打包说明](../packaging/README.md)。不要为了交接文档更新重跑整套引擎测试。
 - 保留各上游 LICENSE、NOTICE 和资产署名；开源代码许可不等于所有品牌素材都可复用。Weave 使用自己的应用标识和图标。
 
@@ -47,6 +47,7 @@ Upstream source licenses are MIT OR Apache-2.0; individual third-party assets an
 
 The local `crates/ui-egui/src/app/hosted.rs` adapters retain each editor's document model and editing view while delegating application lifecycle and file operations to Weave Office. Root integration tests exercise these adapters; the upstream standalone applications are not launched by Weave Office.
 
+- For a desktop Save or Save As, the host supplies a one-shot writer for the exact destination. WordCraft, GridCraft and DeckCraft consume it inside the normal save command after checking access and encoding the document. PdfCraft and the text editors pass the encoded bytes to the same host policy. The host stages the file, checks the path and disk version again, then publishes it. A failed write must keep the document dirty and leave its previous save point intact. Standalone sessions keep their own writers. See the [late-write tests](../src/host/save/tests.rs).
 - WordCraft and DeckCraft consume completed host picture selections before save/close checks. Word file-dialog services, Grid picture services and Deck picture inboxes are connected to the root native chooser by `src/office_files.rs`; results retain their originating document and request identity.
 - GridCraft PDF/CSV/HTML export commands and DeckCraft export/template commands are queued to the host even when a caller supplies a path. The host currently supports shared PDF export; unsupported formats produce an error rather than bypassing its write policy.
 - GridCraft host-tab deactivation retains cell drafts and their selection. Save still validates and commits the draft; a rejected value must not prevent the host's explicit discard/close transaction.

@@ -27,6 +27,10 @@ pub mod selection;
 pub mod tables;
 pub mod windows;
 
+/// One synchronous publication of a hosted document, after encoding and
+/// access checks and before the engine records its save point.
+pub type HostSaveWriter = Box<dyn FnOnce(&std::path::Path, &[u8]) -> std::result::Result<(), String> + Send + Sync>;
+
 use std::sync::Arc;
 
 use gridcraft_calc::Calc;
@@ -451,6 +455,8 @@ pub type TextWidth = Arc<dyn Fn(&str, &model::Font, bool) -> f32 + Send + Sync>;
 
 #[derive(Default)]
 pub struct Session {
+    /// Installed only for the host's current file.saveAs dispatch.
+    pub host_save_writer: Option<crate::HostSaveWriter>,
     docs: Vec<DocState>,
     /// Index in `docs` of the active window's workbook.
     active: usize,

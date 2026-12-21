@@ -378,12 +378,17 @@ impl PdfCraftApp {
 
     /// A synchronous atomic save: no UI edits can interleave between serialization and commit.
     pub fn hosted_save(&mut self, path: &Path) -> Result<(), String> {
+        self.hosted_save_with(path, |destination, bytes| crate::editing::write_atomically(destination, bytes).map_err(|e| e.to_string()))
+    }
+
+    /// The host publishes only bytes that passed the normal PDF checks.
+    pub fn hosted_save_with(&mut self, path: &Path, write: impl FnOnce(&str, &[u8]) -> Result<(), String>) -> Result<(), String> {
         self.hosted_flush()?;
         let (_, id) = self.active_ids().ok_or("No PDF is open")?;
         let bytes = self.session.save_bytes(id).map_err(|e| e.to_string())?;
         self.session.check_save(id, &bytes).map_err(|e| e.to_string())?;
         let destination = path.to_str().ok_or("The PDF destination is not valid UTF-8")?;
-        crate::editing::write_atomically(destination, &bytes).map_err(|e| e.to_string())?;
+        write(destination, &bytes)?;
         self.session.mark_saved(id, bytes, Some(destination.to_owned())).map_err(|e| e.to_string())?;
         if let Some(doc) = self.session.get(id) {
             for view in &mut self.views {

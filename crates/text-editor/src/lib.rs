@@ -297,8 +297,18 @@ impl TextApp {
     }
 
     pub fn save(&mut self, path: &Path) -> Result<(), String> {
+        self.save_with(path, file::write_atomically)
+    }
+
+    /// A hosted publisher can check the destination after encoding. Only
+    /// change the saved revision and typing boundary after it succeeds.
+    pub fn save_with(
+        &mut self,
+        path: &Path,
+        write: impl FnOnce(&Path, &[u8]) -> Result<(), String>,
+    ) -> Result<(), String> {
         let bytes = self.bytes()?;
-        file::write_atomically(path, &bytes)?;
+        write(path, &bytes)?;
         if self.saved.text_changed || self.format != self.saved.format {
             self.saved.text.clone_from(&self.text);
             self.saved.format = self.format;

@@ -3,15 +3,18 @@
 //! Confirmation is valid only while both are still the same.
 
 use super::{Host, canonical_destination, extension, resolves_to};
-use crate::language::tr;
+use crate::{
+    editor::{Editor, SaveWriter},
+    language::tr,
+};
 use std::{
-    io::ErrorKind,
+    io::{ErrorKind, Write},
     path::{Path, PathBuf},
-    sync::PoisonError,
+    sync::{Arc, OnceLock, PoisonError},
 };
 use weave_workspace::{DiskVersion, TabId};
 
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DiskChange {
     Modified(DiskVersion),
     Missing,
@@ -30,6 +33,94 @@ pub(crate) enum SaveOutcome {
     Conflict(SaveConflict),
 }
 
+fn changed() -> String {
+    tr("磁盘上的文件已更改，请另存为副本。").into()
+}
+
+/// The picker or conflict dialog authorizes a specific version, never
+/// whatever file happens to be there after the encoder has finished.
+struct Target {
+    requested: PathBuf,
+    resolved: PathBuf,
+    version: Option<DiskVersion>,
+}
+
+type Publication = Result<DiskVersion, DiskChange>;
+
+fn current_version(path: &Path) -> Result<Option<DiskVersion>, String> {
+    match DiskVersion::read(path) {
+        Ok(version) => Ok(Some(version)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("{}: {e}", path.display())),
+    }
+}
+
+impl Target {
+    /// Keep the engine's command lifecycle and file access policy. Returning
+    /// an error through the writer prevents it acknowledging a failed save.
+    fn writer(self, outcome: Arc<OnceLock<Publication>>) -> SaveWriter {
+        Box::new(move |path, bytes| {
+            if path != self.resolved {
+                return Err(changed());
+            }
+            let result = self.publish(bytes)?;
+            let saved = result.is_ok();
+            outcome.set(result).map_err(|_| changed())?;
+            if saved { Ok(()) } else { Err(changed()) }
+        })
+    }
+
+    fn publish(&self, bytes: &[u8]) -> Result<Publication, String> {
+        let path = &self.resolved;
+        let error = |e: std::io::Error| format!("{}: {e}", path.display());
+        let parent = path.parent().ok_or("缺少文件名")?;
+        if parent.canonicalize().map_err(error)? != parent {
+            return Ok(Err(DiskChange::Redirected));
+        }
+        let mut staged = tempfile::NamedTempFile::new_in(parent).map_err(error)?;
+        staged.write_all(bytes).map_err(error)?;
+        let committed = DiskVersion::from_bytes(path, bytes);
+        staged.as_file().sync_all().map_err(error)?;
+
+        // Check both the user-facing path and the resolved name. Do not
+        // follow a link introduced during a save, even for identical bytes.
+        if canonical_destination(&self.requested)? != *path || canonical_destination(path)? != *path
+        {
+            return Ok(Err(DiskChange::Redirected));
+        }
+        let current = current_version(path)?;
+        if current.as_ref().is_some_and(|v| v.path() != path) {
+            return Ok(Err(DiskChange::Redirected));
+        }
+        if current != self.version {
+            return Ok(Err(
+                current.map_or(DiskChange::Missing, DiskChange::Modified)
+            ));
+        }
+        if current.is_some() {
+            let meta = path.symlink_metadata().map_err(error)?;
+            if !meta.is_file() || meta.permissions().readonly() {
+                return Err(changed());
+            }
+            staged
+                .as_file()
+                .set_permissions(meta.permissions())
+                .map_err(error)?;
+            staged.persist(path).map_err(|e| error(e.error))?;
+        } else if let Err(e) = staged.persist_noclobber(path) {
+            if e.error.kind() == ErrorKind::AlreadyExists {
+                let current = current_version(path)?;
+                return Ok(Err(match current {
+                    Some(v) if v.path() == path => DiskChange::Modified(v),
+                    _ => DiskChange::Redirected,
+                }));
+            }
+            return Err(error(e.error));
+        }
+        Ok(Ok(committed))
+    }
+}
+
 impl Host {
     /// Callers without a confirmation UI get an error and keep their unsaved document.
     pub fn save_as(&mut self, id: TabId, path: &Path) -> Result<(), String> {
@@ -44,6 +135,16 @@ impl Host {
         id: TabId,
         requested: &Path,
         approved: Option<&SaveConflict>,
+    ) -> Result<SaveOutcome, String> {
+        self.save_using(id, requested, approved, Editor::save_with)
+    }
+
+    fn save_using(
+        &mut self,
+        id: TabId,
+        requested: &Path,
+        approved: Option<&SaveConflict>,
+        encode: impl FnOnce(&mut Editor, &Path, SaveWriter) -> Result<(), String>,
     ) -> Result<SaveOutcome, String> {
         self.settle_sheet_transfers()?;
         let registry = self.output_paths.clone();
@@ -70,43 +171,64 @@ impl Host {
             return Err("该文件已在其他标签中打开".into());
         }
         let document = self.documents.get_mut(&id).ok_or("标签不存在")?;
-        if let Some(open) = &tab.path {
-            // The open path was canonical. A new link at that name, or a
-            // swapped parent directory, must never transfer overwrite consent.
-            let change = if open == &destination {
-                match DiskVersion::read(&destination) {
-                    Ok(current) if current.path() != destination => Some(DiskChange::Redirected),
-                    Ok(current) if document.disk.as_ref() == Some(&current) => None,
-                    Ok(current) => Some(DiskChange::Modified(current)),
-                    Err(e) if e.kind() == ErrorKind::NotFound => Some(DiskChange::Missing),
-                    Err(e) => return Err(format!("{}: {e}", destination.display())),
-                }
-            } else if open == requested || resolves_to(open, &destination) {
-                Some(DiskChange::Redirected)
-            } else {
-                None // Save As to another file, confirmed by the system file picker.
-            };
-            if let Some(change) = change {
-                let conflict = SaveConflict {
-                    tab: id,
-                    path: open.clone(),
-                    change,
-                };
-                if conflict.change == DiskChange::Redirected || Some(&conflict) != approved {
-                    return Ok(SaveOutcome::Conflict(conflict));
-                }
+        let ordinary = tab.path.as_ref() == Some(&destination);
+        let conflict = |change| SaveConflict {
+            tab: id,
+            path: tab.path.clone().unwrap_or_else(|| destination.clone()),
+            change,
+        };
+        if !ordinary
+            && tab
+                .path
+                .as_ref()
+                .is_some_and(|open| open == requested || resolves_to(open, &destination))
+        {
+            return Ok(SaveOutcome::Conflict(conflict(DiskChange::Redirected)));
+        }
+        let version = current_version(&destination)?;
+        if version.as_ref().is_some_and(|v| v.path() != destination) {
+            return Err(changed());
+        }
+        if ordinary && (version.is_none() || version != document.disk) {
+            let prompt = conflict(
+                version
+                    .clone()
+                    .map_or(DiskChange::Missing, DiskChange::Modified),
+            );
+            if approved != Some(&prompt) {
+                return Ok(SaveOutcome::Conflict(prompt));
             }
         }
 
-        document.editor.save(&destination)?;
-        document.recovered = false;
-        if document.dirty() {
+        let target = Target {
+            requested: requested.to_owned(),
+            resolved: destination.clone(),
+            version,
+        };
+        let publication = Arc::new(OnceLock::new());
+        let result = encode(
+            &mut document.editor,
+            &destination,
+            target.writer(publication.clone()),
+        );
+        if let Some(Err(change)) = publication.get() {
+            // An overwrite prompt for the original path must never be used
+            // to authorize a different Save As destination.
+            return if ordinary {
+                Ok(SaveOutcome::Conflict(conflict(change.clone())))
+            } else {
+                Err(changed())
+            };
+        }
+        result?;
+        let Some(Ok(committed)) = publication.get() else {
+            return Err(tr("未能确认保存结果，请重试。").into());
+        };
+        if document.editor.dirty() {
             return Err("仍有未提交的修改，请检查编辑区后重试".into());
         }
-        // A save can be followed by a permissions change or deletion. Keep
-        // the completed save, but require confirmation on the next attempt
-        // if we couldn't establish a new baseline.
-        document.disk = DiskVersion::read(&destination).ok();
+        document.recovered = false;
+        document.disk = Some(committed.clone());
         if let Some(old) = &tab.path {
             protected.remove(old);
         }
@@ -117,3 +239,6 @@ impl Host {
         Ok(SaveOutcome::Saved)
     }
 }
+
+#[cfg(test)]
+mod tests;

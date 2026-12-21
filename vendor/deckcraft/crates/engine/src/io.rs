@@ -29,12 +29,19 @@ pub fn read_file(path: &str) -> Result<Vec<u8>, String> {
 /// The bytes go to a temporary sibling first and are renamed over `path`, so a failed save never
 /// truncates the old file. The sibling is in the same folder, so it is inside the root whenever
 /// `path` is.
-#[cfg(not(target_arch = "wasm32"))]
 pub fn write_file(path: &str, bytes: &[u8]) -> Result<(), String> {
+    write_file_with(path, bytes, None)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn write_file_with(path: &str, bytes: &[u8], writer: Option<crate::HostSaveWriter>) -> Result<(), String> {
     use std::io::Write;
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     crate::file_access::check_write(path)?;
+    if let Some(write) = writer {
+        return write(std::path::Path::new(path), bytes);
+    }
     let err = |e: std::io::Error| format!("{path}: {e}");
 
     let target_path = match std::fs::canonicalize(path) {
@@ -67,7 +74,7 @@ pub fn write_file(path: &str, bytes: &[u8]) -> Result<(), String> {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub fn write_file(path: &str, _bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_file_with(path: &str, _bytes: &[u8], _writer: Option<crate::HostSaveWriter>) -> Result<(), String> {
     Err(format!("{path}: saving to a path is not available in the browser"))
 }
 

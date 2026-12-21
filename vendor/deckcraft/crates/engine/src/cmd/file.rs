@@ -488,7 +488,7 @@ fn save(s: &mut Session, p: &Value) -> Result<Value> {
     };
     let format = str_param(p, "format").unwrap_or(format_for_path(&path));
     let bytes = save_bytes(&s.doc()?.doc, format)?;
-    write_file(&path, &bytes)?;
+    crate::io::write_file_with(&path, &bytes, s.host_save_writer.take()).map_err(EngineError::Other)?;
     mark_saved(s, Some(path.clone()))?;
     Ok(json!({"path": path, "bytes": bytes.len()}))
 }

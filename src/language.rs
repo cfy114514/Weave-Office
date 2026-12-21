@@ -110,6 +110,9 @@ pub fn tr(text: &str) -> &str {
         "磁盘上的文件已更改，请另存为副本。" => {
             "The file changed on disk. Save a copy to keep your edits."
         }
+        "未能确认保存结果，请重试。" => {
+            "Could not confirm the save. Please try again."
+        }
         "找不到原文件" => "Original file missing",
         "原文件可能已被移动或删除。你可以另存副本，或在原位置重新创建文件。" => {
             "The file may have been moved or deleted. Save a copy or recreate the file in its original location."

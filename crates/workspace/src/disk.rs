@@ -54,6 +54,15 @@ impl DiskVersion {
         })
     }
 
+    /// Identity of the exact bytes published at an already resolved path.
+    /// Reopening the path after a rename could bless a different writer's file.
+    pub fn from_bytes(resolved_path: &Path, bytes: &[u8]) -> Self {
+        Self {
+            path: resolved_path.to_owned(),
+            digest: Sha256::digest(bytes).into(),
+        }
+    }
+
     pub fn path(&self) -> &Path {
         &self.path
     }

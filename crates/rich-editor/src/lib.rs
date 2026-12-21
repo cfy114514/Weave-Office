@@ -179,7 +179,16 @@ impl RichApp {
     }
 
     pub fn save(&mut self, path: &Path) -> Result<(), String> {
-        self.source.save(path)?;
+        self.save_with(path, weave_text_editor::file::write_atomically)
+    }
+
+    /// Rebase relative resources only after the checked publication succeeds.
+    pub fn save_with(
+        &mut self,
+        path: &Path,
+        write: impl FnOnce(&Path, &[u8]) -> Result<(), String>,
+    ) -> Result<(), String> {
+        self.source.save_with(path, write)?;
         self.update_base();
         Ok(())
     }

@@ -29,6 +29,10 @@ pub mod templates;
 pub mod thesaurus;
 pub mod tools;
 
+/// One synchronous publication of a hosted document, after encoding and
+/// access checks and before the engine records its save point.
+pub type HostSaveWriter = Box<dyn FnOnce(&std::path::Path, &[u8]) -> std::result::Result<(), String> + Send + Sync>;
+
 use std::sync::Arc;
 
 use deckcraft_model::{Presentation, Shape, ShapeId, Slide, SlideId};
@@ -470,6 +474,8 @@ pub struct Clipboard {
 }
 
 pub struct Session {
+    /// Installed only for the host's current file.saveAs dispatch.
+    pub host_save_writer: Option<crate::HostSaveWriter>,
     docs: Vec<DocState>,
     active: Option<usize>,
     pub prefs: Prefs,
@@ -537,6 +543,7 @@ impl Session {
             panics_caught: 0,
             loaded: vec![],
             next_loaded: 0,
+            host_save_writer: None,
             composition_settles: 0,
         }
     }

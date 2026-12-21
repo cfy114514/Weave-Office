@@ -26,6 +26,10 @@ pub(crate) mod snapshot;
 pub mod speech;
 pub(crate) mod view;
 
+/// One synchronous publication of a hosted document, after encoding and
+/// access checks and before the engine records its save point.
+pub type HostSaveWriter = Box<dyn FnOnce(&std::path::Path, &[u8]) -> std::result::Result<(), String> + Send + Sync>;
+
 use std::collections::HashMap;
 
 use serde_json::Value;

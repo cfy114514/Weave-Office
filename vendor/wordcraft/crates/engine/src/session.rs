@@ -48,6 +48,8 @@ pub use view::{StylesPaneDock, ViewState};
 /// every command works on; the other open documents wait in [`DocState`] values and are swapped
 /// in when they become active (see [`Session::documents`]).
 pub struct Session {
+    /// Installed only for the host's current file.saveAs dispatch.
+    pub host_save_writer: Option<crate::HostSaveWriter>,
     pub doc: Document,
     pub sel: Selection,
     pub view: ViewState,

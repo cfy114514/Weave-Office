@@ -280,6 +280,7 @@ impl Session {
             ime_origin: _,
             others: _,
             order: _,
+            host_save_writer: _,
             untitled_count: _,
             #[cfg(not(target_arch = "wasm32"))]
                 recovery: _,

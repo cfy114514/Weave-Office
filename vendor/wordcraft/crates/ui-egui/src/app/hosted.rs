@@ -271,6 +271,12 @@ impl WordApp {
     /// The host's trusted, synchronous save to a chosen local path. Unlike `run("file.save")`,
     /// this writes the file instead of forwarding the command back to the host.
     pub fn hosted_save(&mut self, path: impl AsRef<Path>) -> Result<(), String> {
+        self.hosted_save_with(path, None)
+    }
+
+    /// Keep the complete save command and its bookkeeping on either
+    /// side of the host's checked write. A failed write stays unsaved.
+    pub fn hosted_save_with(&mut self, path: impl AsRef<Path>, writer: Option<wordcraft_engine::HostSaveWriter>) -> Result<(), String> {
         self.hosted_flush()?;
         if self.services.download.is_some() {
             return Err("hosted_save requires local file services, not a download service".into());
@@ -280,7 +286,9 @@ impl WordApp {
             return Err("the save path is empty".into());
         }
         let previous = std::mem::replace(&mut self.hosted_saving, true);
+        self.session.host_save_writer = writer;
         let result = self.run("file.saveAs", json!({"path": path}));
+        self.session.host_save_writer = None;
         self.hosted_saving = previous;
         let result = result?;
         if result.get("saved").and_then(Value::as_bool) != Some(true) {

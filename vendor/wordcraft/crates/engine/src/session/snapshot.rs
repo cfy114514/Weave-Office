@@ -126,6 +126,7 @@ impl Session {
             // The other open documents: a snapshot covers the active one.
             others: _,
             order: _,
+            host_save_writer: _,
             untitled_count: _,
             ime_body_epoch,
             // The IME revision and its caret token are process-global evidence, not document

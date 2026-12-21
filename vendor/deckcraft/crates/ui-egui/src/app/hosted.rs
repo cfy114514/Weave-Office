@@ -65,12 +65,20 @@ impl SlideApp {
     }
 
     pub fn hosted_save(&mut self, path: &std::path::Path) -> Result<(), String> {
+        self.hosted_save_with(path, None)
+    }
+
+    /// Keep the complete save command and its bookkeeping on either
+    /// side of the host's checked write. A failed write stays unsaved.
+    pub fn hosted_save_with(&mut self, path: &std::path::Path, writer: Option<deckcraft_engine::HostSaveWriter>) -> Result<(), String> {
         self.hosted_flush()?;
         let path = path
             .to_str()
             .ok_or_else(|| if self.hosted_zh_hans { "文件路径不是有效的 Unicode 文本" } else { "The file path is not valid Unicode" }.to_string())?;
         self.host_dispatch = true;
+        self.session.host_save_writer = writer;
         let result = self.run("file.saveAs", json!({"path": path}));
+        self.session.host_save_writer = None;
         self.host_dispatch = false;
         result.map(|_| ()).map_err(|e| if self.hosted_zh_hans { format!("保存失败：{e}") } else { e })
     }

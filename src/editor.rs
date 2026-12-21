@@ -6,6 +6,10 @@ use weave_workspace::DocumentKind;
 
 pub use crate::clipboard::Clipboard;
 
+/// One synchronous publication, between serialization and the editor's
+/// update of its path, save point and undo bookkeeping.
+pub(crate) type SaveWriter = Box<dyn FnOnce(&Path, &[u8]) -> Result<(), String> + Send + Sync>;
+
 pub enum Editor {
     Word(Box<wordcraft_ui_egui::WordApp>),
     Sheet(Box<gridcraft_ui_egui::SheetApp>),
@@ -489,6 +493,20 @@ impl Editor {
             Self::Rich(a) => a.hosted_save(path),
         }
     }
+
+    pub(crate) fn save_with(&mut self, path: &Path, write: SaveWriter) -> Result<(), String> {
+        match self {
+            Self::Word(a) => a.hosted_save_with(path, Some(write)),
+            Self::Sheet(a) => a.hosted_save_with(path, Some(write)),
+            Self::Slides(a) => a.hosted_save_with(path, Some(write)),
+            Self::Pdf(a) => {
+                a.hosted_save_with(path, |target, bytes| write(Path::new(target), bytes))
+            }
+            Self::TextFile(a) => a.save_with(path, write),
+            Self::Rich(a) => a.save_with(path, write),
+        }
+    }
+
     pub fn command(&mut self, id: &str, params: Value) -> Result<Value, String> {
         match self {
             Self::Word(a) => a.hosted_command(id, params),

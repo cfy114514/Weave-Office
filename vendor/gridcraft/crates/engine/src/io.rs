@@ -679,10 +679,17 @@ pub fn read_file(path: &str) -> Result<Vec<u8>> {
     Err(EngineError::Other(format!("{path}: no file system in the browser")))
 }
 
-#[cfg(not(target_arch = "wasm32"))]
 pub fn write_file(path: &str, bytes: &[u8]) -> Result<()> {
+    write_file_with(path, bytes, None)
+}
+
+#[cfg(not(target_arch = "wasm32"))]
+pub(crate) fn write_file_with(path: &str, bytes: &[u8], writer: Option<crate::HostSaveWriter>) -> Result<()> {
     use std::io::Write;
     script_sandbox_check(path)?;
+    if let Some(write) = writer {
+        return write(std::path::Path::new(path), bytes).map_err(EngineError::Other);
+    }
     // Write to a temporary file, then rename: a crash never leaves a half-written workbook.
     // The temporary file is created exclusively, so an existing file or symlink at that
     // path (planted by another local user) makes the save fail instead of truncating the
@@ -697,10 +704,8 @@ pub fn write_file(path: &str, bytes: &[u8]) -> Result<()> {
         use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
         opts.mode(p.mode());
     }
-    let mut f = opts.open(&tmp).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        EngineError::Other(format!("{path}: {e}"))
-    })?;
+    // A failed create_new grants no ownership of the existing sibling.
+    let mut f = opts.open(&tmp).map_err(|e| EngineError::Other(format!("{path}: {e}")))?;
     #[cfg(not(unix))]
     if let Some(p) = &prior {
         let _ = f.set_permissions(p.clone());
@@ -718,7 +723,7 @@ pub fn write_file(path: &str, bytes: &[u8]) -> Result<()> {
 }
 
 #[cfg(target_arch = "wasm32")]
-pub fn write_file(path: &str, _bytes: &[u8]) -> Result<()> {
+pub(crate) fn write_file_with(path: &str, _bytes: &[u8], _writer: Option<crate::HostSaveWriter>) -> Result<()> {
     script_sandbox_check(path)?;
     Err(EngineError::Other(format!("{path}: no file system in the browser")))
 }

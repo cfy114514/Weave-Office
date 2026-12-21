@@ -170,6 +170,7 @@ impl Session {
             go_back_step,
             others: Vec::new(),
             order: vec![document_id],
+            host_save_writer: None,
             untitled_count: 1,
         }
     }

@@ -457,6 +457,41 @@ fn save_as_cannot_overwrite_another_open_tab_even_through_a_symlink() {
     }
 }
 
+/// Simulate a viewer that permits reads and writes but denies replacement.
+/// The OS must have the last word even after the digest and path checks pass.
+#[cfg(windows)]
+#[test]
+fn a_windows_sharing_violation_preserves_both_versions_and_allows_retry() {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ: u32 = 1;
+    const FILE_SHARE_WRITE: u32 = 2;
+    for kind in KINDS {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join(format!("预算 2026.{}", extension(kind)));
+        let mut host = Host::default();
+        let id = host.new_document(kind).unwrap();
+        save(&mut host, id, &file);
+        let original = fs::read(&file).unwrap();
+        edit(&mut host, id, "Waiting to save 稍后重试");
+        let pending = content(&mut host, id);
+        let viewer = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .open(&file)
+            .unwrap();
+        assert!(host.save_as(id, &file).is_err(), "{kind:?}");
+        assert_dirty(&mut host, id, true);
+        assert_eq!(content(&mut host, id), pending);
+        assert_eq!(fs::read(&file).unwrap(), original);
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
+        drop(viewer);
+        save(&mut host, id, &file);
+        assert_eq!(host.close(id, false), CloseResult::Closed);
+        let reopened = host.open(&file).unwrap();
+        assert_eq!(content(&mut host, reopened), pending, "{kind:?}");
+    }
+}
+
 #[test]
 fn new_code_files_take_the_language_and_extension_of_their_tile() {
     let mut host = Host::default();

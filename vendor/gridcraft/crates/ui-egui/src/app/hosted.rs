@@ -100,10 +100,18 @@ impl SheetApp {
     }
 
     pub fn hosted_save(&mut self, path: &std::path::Path) -> Result<(), String> {
+        self.hosted_save_with(path, None)
+    }
+
+    /// Keep the complete save command and its bookkeeping on either
+    /// side of the host's checked write. A failed write stays unsaved.
+    pub fn hosted_save_with(&mut self, path: &std::path::Path, writer: Option<gridcraft_engine::HostSaveWriter>) -> Result<(), String> {
         self.hosted_flush()?;
         let path = path.to_str().ok_or("The file path is not valid Unicode")?;
         self.host_dispatch = true;
+        self.session.host_save_writer = writer;
         let result = self.run("file.saveAs", json!({"path": path}));
+        self.session.host_save_writer = None;
         self.host_dispatch = false;
         result.map(|_| ())
     }
