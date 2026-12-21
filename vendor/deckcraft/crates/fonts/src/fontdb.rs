@@ -1014,7 +1014,9 @@ impl FontDb {
                 .iter()
                 .filter(|face| face.has_outlines())
                 .filter_map(|face| Some((face, skrifa::FontRef::new(&face.tables).ok()?)))
-                .flat_map(|(face, font)| catalog_names(&font).into_iter().map(|(family, style)| CatalogEntry { family, style, path: face.path.clone() }))
+                .flat_map(|(face, font)| {
+                    catalog_names(&font).into_iter().map(|(family, style)| CatalogEntry { family, style, path: face.path.clone() })
+                })
                 .collect();
             let n = found.len();
             log::debug!("cataloged {n} system font faces");

@@ -121,7 +121,9 @@ fn file_faces(data: &[u8]) -> Vec<(u32, String, Vec<String>, String)> {
         Ok(FileRef::Collection(c)) => c.len(),
         Err(_) => return Vec::new(),
     };
-    (0..count).filter_map(|i| face_names(&skrifa::FontRef::from_index(data, i).ok()?).map(|(family, names, style)| (i, family, names, style))).collect()
+    (0..count)
+        .filter_map(|i| face_names(&skrifa::FontRef::from_index(data, i).ok()?).map(|(family, names, style)| (i, family, names, style)))
+        .collect()
 }
 
 /// A face's family, every family name it goes by (see [`Face::names`]) and its style name.
