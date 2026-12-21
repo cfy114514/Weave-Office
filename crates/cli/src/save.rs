@@ -1,6 +1,7 @@
 //! Give each engine a fresh path with the requested file name and extension.
 //! Publish only a completed file. The private staging directory stays on the
-//! destination filesystem and is cleaned up even on error or panic.
+//! destination filesystem. A conflict during rollback keeps any displaced
+//! versions and reports their location to the caller.
 
 mod plain;
 
@@ -11,7 +12,7 @@ use std::path::{Path, PathBuf};
 use crate::engines::Doc;
 use crate::error::CliError;
 use serde_json::{Value, json};
-use weave_workspace::DiskVersion;
+use weave_workspace::{DiskVersion, PublishError, StagedFile};
 
 /// Resolve the destination once so publishing uses the exact path we checked.
 pub(crate) struct Target<'a> {
@@ -142,16 +143,9 @@ impl<'a> Target<'a> {
         let name = path
             .file_name()
             .ok_or_else(|| CliError::new("invalid_path", "missing file name"))?;
-        let mut builder = tempfile::Builder::new();
-        builder.prefix(".weave-");
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            builder.permissions(Permissions::from_mode(0o700));
-        }
-        let directory = builder.tempdir_in(parent(&self.path))?;
-        let staged = tempfile::TempPath::try_from_path(directory.path().join(name))?;
-        let result = write(&staged).map_err(|mut error| {
+        let output = StagedFile::new(parent(&self.path), path)?;
+        let staged = output.path();
+        let result = write(staged).map_err(|mut error| {
             error.message = error
                 .message
                 .replace(staged.to_string_lossy().as_ref(), &path.to_string_lossy());
@@ -165,14 +159,15 @@ impl<'a> Target<'a> {
                 format!("{}: the engine wrote nothing", path.display()),
             ));
         }
-        let file = File::options().write(true).open(&staged)?;
+        let file = File::options().write(true).open(staged)?;
         if let Some(permissions) = &self.permissions {
             file.set_permissions(permissions.clone())?;
         }
         file.sync_all()?;
         drop(file);
         // Encoding and syncing may take a while. Recheck as late as possible.
-        let published = if let Some(expected) = &self.original {
+        if let Some(expected) = &self.original {
+            let written = DiskVersion::read(staged)?;
             let checked = DiskVersion::before_replace(path).map_err(|error| {
                 if error.kind() == ErrorKind::WouldBlock {
                     CliError::new(
@@ -197,22 +192,32 @@ impl<'a> Target<'a> {
             {
                 return Err(changed(path));
             }
-            checked
-                .publish(|| staged.persist(&self.path))
-                .map_err(|_| changed(path))?
+            output
+                .replace(checked, &written)
+                .map_err(|error| match error {
+                    PublishError::Changed => changed(path),
+                    PublishError::Io(e) => CliError::new("io", format!("{}: {e}", path.display())),
+                    PublishError::Retained(folder) => CliError::new(
+                        "file_changed",
+                        format!("{} changed again while saving", path.display()),
+                    )
+                    .suggest(format!(
+                        "check the original path and the copies kept in {}",
+                        folder.display()
+                    )),
+                })?;
         } else {
             if parent(path).canonicalize()?.join(name) != self.path {
                 return Err(changed(path));
             }
-            staged.persist_noclobber(&self.path)
-        };
-        published.map_err(|e| {
-            if self.original.is_none() && e.error.kind() == ErrorKind::AlreadyExists {
-                exists(path)
-            } else {
-                CliError::new("io", format!("{}: {}", path.display(), e.error))
-            }
-        })?;
+            output.create(&self.path).map_err(|e| {
+                if e.kind() == ErrorKind::AlreadyExists {
+                    exists(path)
+                } else {
+                    CliError::new("io", format!("{}: {e}", path.display()))
+                }
+            })?;
+        }
         Ok(result)
     }
 

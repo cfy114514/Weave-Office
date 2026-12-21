@@ -2,6 +2,9 @@
 //! Compare at open/save boundaries only. An editor or sync tool can replace a
 //! file with bytes of the same length and even restore the old modification time.
 
+mod publish;
+pub use publish::{PublishError, StagedFile};
+
 use sha2::{Digest, Sha256};
 use std::{
     fs::{File, TryLockError},
@@ -94,21 +97,11 @@ impl CheckedTarget {
         &self.version
     }
 
-    /// The caller can still be checking permissions and the input path after
-    /// the checksum. Recheck the name at the last possible moment. This is
-    /// not atomic with respect to another program that ignores file locks.
-    /// Run just the final rename here. MoveFileEx can reject an existing
-    /// destination with an open handle, so release it at the last possible
-    /// point on Windows. Unix keeps the lock through the rename.
-    pub fn publish<T>(self, rename: impl FnOnce() -> T) -> io::Result<T> {
-        if self.requested.canonicalize()? != self.version.path
-            || FileStamp::read(&self.version.path)? != self.stamp
-        {
-            return Err(io::Error::other("file changed before publication"));
-        }
-        #[cfg(windows)]
-        drop(self);
-        Ok(rename())
+    fn unchanged(&self) -> bool {
+        self.requested
+            .canonicalize()
+            .is_ok_and(|path| path == self.version.path)
+            && FileStamp::read(&self.version.path).is_ok_and(|stamp| stamp == self.stamp)
     }
 }
 
@@ -263,9 +256,7 @@ mod tests {
         other.set_modified(original_time).unwrap();
         drop(other);
         assert_eq!(path.metadata().unwrap().modified().unwrap(), original_time);
-        assert!(checked
-            .publish(|| panic!("would overwrite the replacement"))
-            .is_err());
+        assert!(!checked.unchanged());
         assert_eq!(fs::read(&path).unwrap(), b"other");
     }
 
@@ -282,6 +273,6 @@ mod tests {
         let checked = DiskVersion::before_replace(&alias).unwrap();
         fs::remove_file(&alias).unwrap();
         symlink("second.txt", &alias).unwrap();
-        assert!(checked.publish(|| panic!("redirected alias")).is_err());
+        assert!(!checked.unchanged());
     }
 }

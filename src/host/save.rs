@@ -12,7 +12,7 @@ use std::{
     path::{Path, PathBuf},
     sync::{Arc, OnceLock, PoisonError},
 };
-use weave_workspace::{DiskVersion, TabId};
+use weave_workspace::{DiskVersion, PublishError, StagedFile, TabId};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum DiskChange {
@@ -77,10 +77,19 @@ impl Target {
         if parent.canonicalize().map_err(error)? != parent {
             return Ok(Err(DiskChange::Redirected));
         }
-        let mut staged = tempfile::NamedTempFile::new_in(parent).map_err(error)?;
-        staged.write_all(bytes).map_err(error)?;
+        let staged = StagedFile::new(parent, path).map_err(error)?;
+        let mut options = std::fs::File::options();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut output = options.open(staged.path()).map_err(error)?;
+        output.write_all(bytes).map_err(error)?;
         let committed = DiskVersion::from_bytes(path, bytes);
-        staged.as_file().sync_all().map_err(error)?;
+        output.sync_all().map_err(error)?;
+        drop(output);
 
         // Check both the user-facing path and the resolved name. Do not
         // follow a link introduced during a save, even for identical bytes.
@@ -110,23 +119,27 @@ impl Target {
             if !meta.is_file() || meta.permissions().readonly() {
                 return Err(changed());
             }
+            std::fs::set_permissions(staged.path(), meta.permissions()).map_err(error)?;
             staged
-                .as_file()
-                .set_permissions(meta.permissions())
-                .map_err(error)?;
-            checked
-                .publish(|| staged.persist(path))
-                .map_err(|_| changed())?
-                .map_err(|e| error(e.error))?;
-        } else if let Err(e) = staged.persist_noclobber(path) {
-            if e.error.kind() == ErrorKind::AlreadyExists {
+                .replace(checked, &committed)
+                .map_err(|failure| match failure {
+                    PublishError::Changed => changed(),
+                    PublishError::Io(e) => error(e),
+                    PublishError::Retained(folder) => format!(
+                        "{} {}",
+                        tr("保存时文件再次变化，请核对原路径及以下目录中的副本。"),
+                        folder.display()
+                    ),
+                })?;
+        } else if let Err(e) = staged.create(path) {
+            if e.kind() == ErrorKind::AlreadyExists {
                 let current = current_version(path)?;
                 return Ok(Err(match current {
                     Some(v) if v.path() == path => DiskChange::Modified(v),
                     _ => DiskChange::Redirected,
                 }));
             }
-            return Err(error(e.error));
+            return Err(error(e));
         }
         Ok(Ok(committed))
     }

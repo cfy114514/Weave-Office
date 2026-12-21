@@ -8154,9 +8154,11 @@ name = "weave-workspace"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "rustix 1.1.6",
  "sha2 0.11.1",
  "tempfile",
  "winapi-util",
+ "winsafe",
 ]
 
 [[package]]
