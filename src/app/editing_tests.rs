@@ -297,6 +297,58 @@ fn a_new_text_document_and_spreadsheet_take_typing() {
     }
 }
 
+/// A busy window can receive an edit and a close request in one pass. The
+/// document starts clean so a premature check would discard it silently.
+#[test]
+fn closing_after_typing_in_one_frame_offers_to_save_the_actual_text() {
+    use egui::{Event, Key, Modifiers};
+    let press = |key, modifiers| Event::Key {
+        key,
+        physical_key: Some(key),
+        pressed: true,
+        repeat: false,
+        modifiers,
+    };
+    for (key, modifiers, quit, edit) in [
+        (
+            Key::W,
+            Modifiers::COMMAND,
+            false,
+            Event::Text("editor".into()),
+        ),
+        (
+            Key::F4,
+            Modifiers::COMMAND,
+            false,
+            Event::Paste("editor".into()),
+        ),
+        (
+            Key::Q,
+            Modifiers::COMMAND,
+            true,
+            Event::Text("editor".into()),
+        ),
+        (Key::F4, Modifiers::ALT, true, Event::Paste("editor".into())),
+    ] {
+        let (mut running, id) = Running::new(DocumentKind::PlainText);
+        running.ctx.set_os(egui::os::OperatingSystem::Windows);
+        assert!(!running.app.host.dirty(id));
+        running.pass(vec![edit, press(key, modifiers)]);
+        running.idle(4);
+        assert_eq!(running.app.close_prompt, Some(id), "{modifiers:?}+{key:?}");
+        assert_eq!(running.app.close_plan.as_ref().map(|p| p.quit), Some(quit));
+        assert!(!running.app.allow_exit);
+        running.pass(vec![press(Key::Escape, Modifiers::NONE)]);
+        running.idle(3);
+        assert!(running.app.close_plan.is_none());
+        assert!(running.app.host.dirty(id));
+        let crate::editor::Editor::TextFile(editor) = running.editor(id) else {
+            panic!("expected the original text document");
+        };
+        assert_eq!(editor.text(), "editor");
+    }
+}
+
 /// Back on a spreadsheet after making a presentation: the sheet's ribbon still takes clicks.
 #[test]
 fn a_spreadsheets_ribbon_takes_clicks_after_switching_back_from_a_new_presentation() {

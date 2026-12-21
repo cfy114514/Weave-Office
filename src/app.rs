@@ -49,6 +49,10 @@ struct ClosePlan {
     index: usize,
     quit: bool,
 }
+enum WindowClose {
+    Tab(TabId),
+    Quit,
+}
 #[derive(Clone, Copy)]
 enum FilePurpose {
     Open,
@@ -101,6 +105,7 @@ pub struct WeaveApp {
     mounted: Option<TabId>,
     panes: crate::panes::Panes,
     actions: VecDeque<Action>,
+    close_after_input: Option<WindowClose>,
     close_plan: Option<ClosePlan>,
     close_prompt: Option<TabId>,
     save_conflict: Option<crate::host::SaveConflict>,
@@ -176,6 +181,7 @@ impl WeaveApp {
             mounted: None,
             panes: crate::panes::Panes::default(),
             actions: files.into_iter().map(Action::Open).collect(),
+            close_after_input: None,
             close_plan: None,
             close_prompt: None,
             save_conflict: None,
@@ -804,9 +810,41 @@ impl WeaveApp {
         self.close_focus = None;
         true
     }
+    /// A close plan freezes input and checks dirty flags before the editor runs.
+    /// Let edits delivered alongside the close request reach the document first.
+    fn window_close(&mut self, ctx: &egui::Context, request: WindowClose) {
+        if !self.host_dialog_open()
+            && self.live_editor()
+            && ctx.input(|input| {
+                input.events.iter().any(|event| {
+                    matches!(
+                        event,
+                        egui::Event::Text(_)
+                            | egui::Event::Paste(_)
+                            | egui::Event::Cut
+                            | egui::Event::Ime(_)
+                            | egui::Event::Key { pressed: true, .. }
+                    )
+                })
+            })
+        {
+            if !matches!(self.close_after_input, Some(WindowClose::Quit)) {
+                self.close_after_input = Some(request);
+            }
+            ctx.request_repaint();
+        } else {
+            self.start_window_close(request);
+        }
+    }
+    fn start_window_close(&mut self, request: WindowClose) {
+        match request {
+            WindowClose::Tab(id) => self.begin_close(Some(id), false),
+            WindowClose::Quit => self.begin_close(None, true),
+        }
+    }
     fn request_quit(&mut self, ctx: &egui::Context) {
         crate::native_file_panel::reveal_app();
-        self.begin_close(None, true);
+        self.window_close(ctx, WindowClose::Quit);
         // Native menu and Dock quit also arrive while eframe suspends UI for hidden windows.
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
@@ -1150,7 +1188,11 @@ impl WeaveApp {
                         self.actions.push_back(Action::Save(id, action == 3));
                     }
                 }
-                4 => self.begin_close(self.host.workspace.active(), false),
+                4 => {
+                    if let Some(id) = self.host.workspace.active() {
+                        self.window_close(ctx, WindowClose::Tab(id));
+                    }
+                }
                 6 => self.preferences = true,
                 7 | 8 => self.next_tab(action == 8),
                 9 => self.begin_print(ctx),
@@ -2235,6 +2277,14 @@ impl eframe::App for WeaveApp {
         ctx.send_viewport_cmd(egui::ViewportCommand::Title(title));
         if !self.allow_exit && !self.actions.is_empty() {
             self.process_actions(&ctx);
+        }
+        // A dialog or error raised while applying the edits takes precedence.
+        // Do not keep an old close request around for a later document.
+        if let Some(request) = self.close_after_input.take()
+            && !self.allow_exit
+            && !self.host_dialog_open()
+        {
+            self.start_window_close(request);
         }
         if self.close_plan.is_some() {
             ctx.request_repaint();
@@ -3902,6 +3952,7 @@ mod tests {
             mounted,
             panes: crate::panes::Panes::default(),
             actions: VecDeque::new(),
+            close_after_input: None,
             close_plan: None,
             close_prompt: None,
             save_conflict: None,
