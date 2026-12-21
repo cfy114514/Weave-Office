@@ -163,6 +163,7 @@ def main() -> None:
                            "app::tests::crowded_", "app::tests::recovery_", "recovery::tests::",
                            "app::editing_tests::closing_after_typing_",
                            "ui::tests::coalesced_", "lines::tests::", "tests::mixed_",
+                           "tests::legacy_aliases_", "tests::encoding_switch_",
                            "tests::inserting_and_removing_rows_", "tests::deleting_repeated_lines_",
                            "tests::explicit_conversion_only_"],
                           ["--test", "host_integration", "--test", "hosted_views"]):

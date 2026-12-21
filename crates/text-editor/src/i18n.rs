@@ -68,6 +68,9 @@ pub fn tr(zh: bool, text: &str) -> &str {
         "此语言没有行注释" => "This language has no line comments",
         "未知命令" => "Unknown command",
         "不支持此编码" => "Unsupported encoding",
+        "当前编码会改变部分字符，请改用 UTF-8 保存。" => {
+            "Some characters would change in this encoding. Switch to UTF-8 and save again."
+        }
         "不支持此语言" => "Unsupported language",
         "文件较大,已关闭语法高亮" => "Large file: syntax colors are off",
         "找不到 {target}" => "Could not find {target}",

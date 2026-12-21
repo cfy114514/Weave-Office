@@ -191,15 +191,18 @@ pub fn encode_with_lines(
 ) -> Result<Vec<u8>, String> {
     let rendered = lines::render(text, format.line_ending, mixed);
     let text = rendered.as_ref();
-    let mut out = Vec::with_capacity(text.len() + 3);
     match format.encoding {
         TextEncoding::Utf8 => {
-            if format.bom {
-                out.extend_from_slice(b"\xEF\xBB\xBF");
+            if !format.bom {
+                return Ok(rendered.into_owned().into_bytes());
             }
+            let mut out = Vec::with_capacity(text.len() + 3);
+            out.extend_from_slice(b"\xEF\xBB\xBF");
             out.extend_from_slice(text.as_bytes());
+            Ok(out)
         }
         TextEncoding::Utf16Le | TextEncoding::Utf16Be => {
+            let mut out = Vec::with_capacity(text.len() + 2);
             let little = format.encoding == TextEncoding::Utf16Le;
             if format.bom {
                 out.extend_from_slice(if little { b"\xFF\xFE" } else { b"\xFE\xFF" });
@@ -211,19 +214,39 @@ pub fn encode_with_lines(
                     unit.to_be_bytes()
                 });
             }
+            Ok(out)
         }
         TextEncoding::Legacy(encoding) => {
             let (bytes, _, unmappable) = encoding.encode(text);
-            if unmappable {
-                return Err(format!(
-                    "文本中有 {} 编码无法表示的字符,请改用 UTF-8 保存",
-                    encoding.name()
-                ));
+            if unmappable || !round_trips(encoding, &bytes, text.as_bytes()) {
+                return Err("当前编码会改变部分字符，请改用 UTF-8 保存。".into());
             }
-            out.extend_from_slice(&bytes);
+            Ok(bytes.into_owned())
         }
     }
-    Ok(out)
+}
+
+/// Some encoders map distinct characters to the same bytes without reporting
+/// an error (e.g. U+00A5 and a backslash in Shift_JIS). Compare the decoded
+/// bytes in chunks instead of allocating another document-sized string.
+fn round_trips(encoding: &'static Encoding, mut bytes: &[u8], mut expected: &[u8]) -> bool {
+    use encoding_rs::DecoderResult;
+    let mut decoder = encoding.new_decoder_without_bom_handling();
+    let mut buf = [0_u8; 8192];
+    loop {
+        let (result, read, written) =
+            decoder.decode_to_utf8_without_replacement(bytes, &mut buf, true);
+        let Some(rest) = expected.strip_prefix(&buf[..written]) else {
+            return false;
+        };
+        expected = rest;
+        bytes = &bytes[read..];
+        match result {
+            DecoderResult::InputEmpty => return bytes.is_empty() && expected.is_empty(),
+            DecoderResult::OutputFull if read > 0 || written > 0 => continue,
+            _ => return false,
+        }
+    }
 }
 
 #[cfg(test)]
@@ -277,6 +300,35 @@ mod tests {
         assert!(decode(b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR").is_err());
         assert!(!looks_like_text(b"PK\x03\x04\0\0"));
         assert!(looks_like_text("# 标题\n".as_bytes()));
+    }
+
+    #[test]
+    fn legacy_aliases_must_survive_decoding_across_buffer_boundaries() {
+        for (encoding, safe, alias) in [
+            (encoding_rs::SHIFT_JIS, "見積書 1234円", "¥"),
+            (encoding_rs::EUC_JP, "日本語", "−"),
+            (encoding_rs::ISO_2022_JP, "漢字", "｡"),
+            (encoding_rs::GBK, "中文", "\u{e78d}"),
+        ] {
+            let format = Format {
+                encoding: TextEncoding::Legacy(encoding),
+                bom: false,
+                line_ending: LineEnding::Lf,
+            };
+            // The encoder reports success for these aliases, even though
+            // decoding produces a different Unicode scalar.
+            let (bytes, _, unmappable) = encoding.encode(alias);
+            assert!(!unmappable);
+            assert_ne!(encoding.decode_without_bom_handling(&bytes).0, alias);
+            assert!(encode(alias, format).is_err(), "{}", encoding.name());
+            let mut text = format!("{}{}", "x".repeat(8191), safe.repeat(8193));
+            assert_eq!(
+                encode(&text, format).unwrap(),
+                encoding.encode(&text).0.as_ref()
+            );
+            text.push_str(alias);
+            assert!(encode(&text, format).is_err(), "{}", encoding.name());
+        }
     }
 
     #[test]

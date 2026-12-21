@@ -292,6 +292,7 @@ impl TextApp {
             return Ok(bytes.to_vec());
         }
         file::encode_with_lines(&self.text, self.format(), self.mixed_lines())
+            .map_err(|e| self.tr(&e).to_owned())
     }
 
     fn mixed_lines(&self) -> Option<&file::MixedLines> {
@@ -838,7 +839,7 @@ impl TextApp {
                     && let Err(error) = file::encode(&self.text, self.format)
                 {
                     self.format = previous;
-                    return Err(error);
+                    return Err(self.tr(&error).to_owned());
                 }
             }
             "language.set" => {
@@ -1498,6 +1499,31 @@ mod tests {
         assert_eq!(format.line_ending, file::LineEnding::CrLf);
         assert_eq!(format.encoding, file::TextEncoding::Utf8);
         assert_eq!(app.text(), "abc\n");
+    }
+
+    #[test]
+    fn legacy_aliases_keep_the_dirty_document_and_a_readable_draft() {
+        let mut app = TextApp::from_bytes(Kind::PlainText, "a.txt", b"100\n").unwrap();
+        app.command("file.encoding", json!({"value": "shift_jis"}))
+            .unwrap();
+        app.apply(Edit {
+            range: 0..0,
+            text: "¥".into(),
+            selection: Selection::caret(2),
+        });
+        let snapshot = app.recovery_snapshot();
+        let err = app
+            .save_with(Path::new("a.txt"), |_, _| panic!("unexpected write"))
+            .unwrap_err();
+        assert!(err.contains("UTF-8"));
+        app.set_language_code("en");
+        assert!(app.bytes().unwrap_err().contains("Switch to UTF-8"));
+        assert!(app.dirty());
+        assert_eq!(app.text(), "¥100\n");
+        assert_eq!(file::decode(&snapshot().unwrap()).unwrap().0, app.text());
+        app.command("file.encoding", json!({"value": "utf-8"}))
+            .unwrap();
+        assert_eq!(app.bytes().unwrap(), "¥100\n".as_bytes());
     }
 
     #[test]
