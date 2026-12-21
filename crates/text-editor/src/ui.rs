@@ -1,6 +1,8 @@
 //! Drawing the editor: the command bar under the host's ribbon tabs, the find bar, the text
 //! with its gutter and live-preview decorations, the outline and the status bar.
 
+mod input;
+
 use crate::edit::{self, Selection};
 use crate::layout::{self, BOLD_FAMILY, MONO_FAMILY, Palette, Reveal, Style};
 use crate::markdown::{self, Decoration, Parsed};
@@ -229,7 +231,7 @@ fn families(ctx: &egui::Context) -> (FontFamily, FontFamily) {
 pub fn show(app: &mut TextApp, ui: &mut Ui) {
     ensure_fonts(ui.ctx());
     crate::sidebar::begin_frame(app);
-    shortcuts(app, ui);
+    let late = input::collect(app, ui);
     if app.ribbon_tab.is_some() {
         egui::Panel::top("weave-text-commands")
             .exact_size(36.0)
@@ -270,6 +272,7 @@ pub fn show(app: &mut TextApp, ui: &mut Ui) {
     egui::CentralPanel::no_frame()
         .frame(egui::Frame::NONE.fill(background))
         .show(ui, |ui| editor(app, ui));
+    late.apply(app, ui);
     crate::palette::show(app, &ui.ctx().clone());
 }
 
@@ -307,285 +310,6 @@ fn run(app: &mut TextApp, id: &str, params: Value) {
     if let Err(error) = app.command(id, params) {
         app.notice = Some(error);
     }
-}
-
-fn shortcuts(app: &mut TextApp, ui: &mut Ui) {
-    if app.palette.is_some() {
-        return;
-    }
-    let text_id = app.text_id();
-    let focused = ui.memory(|m| m.has_focus(text_id));
-    let markdown = app.kind == Kind::Markdown;
-    let editable = !(markdown && app.view == View::Reading);
-    let code = !markdown && !app.language.is_plain();
-    let mut commands: Vec<(&'static str, Value)> = Vec::new();
-    let mut pairs: Vec<char> = Vec::new();
-    ui.input_mut(|i| {
-        // IME composition: Enter and Tab belong to the input method.
-        for event in &i.events {
-            if let egui::Event::Ime(ime) = event {
-                app.cache.composing =
-                    matches!(ime, egui::ImeEvent::Preedit { text, .. } if !text.is_empty());
-            }
-        }
-        let plain_enter = i.modifiers.is_none() || i.modifiers == Modifiers::SHIFT;
-        let cmd = Modifiers::COMMAND;
-        let shift = Modifiers::SHIFT;
-        let alt = Modifiers::ALT;
-        let mut key = |m: Modifiers,
-                       k: Key,
-                       id: &'static str,
-                       params: Value,
-                       commands: &mut Vec<(&'static str, Value)>| {
-            if i.consume_key(m, k) {
-                commands.push((id, params));
-                true
-            } else {
-                false
-            }
-        };
-        key(
-            cmd | shift,
-            Key::P,
-            "palette.commands",
-            json!({}),
-            &mut commands,
-        );
-        key(cmd | alt, Key::O, "palette.files", json!({}), &mut commands);
-        key(
-            cmd | shift,
-            Key::F,
-            "edit.searchFolder",
-            json!({}),
-            &mut commands,
-        );
-        key(cmd | alt, Key::F, "edit.replace", json!({}), &mut commands);
-        key(cmd, Key::F, "edit.find", json!({}), &mut commands);
-        key(
-            cmd | shift,
-            Key::G,
-            "edit.findPrevious",
-            json!({}),
-            &mut commands,
-        );
-        key(cmd, Key::G, "edit.findNext", json!({}), &mut commands);
-        key(
-            shift,
-            Key::F3,
-            "edit.findPrevious",
-            json!({}),
-            &mut commands,
-        );
-        key(
-            Modifiers::NONE,
-            Key::F3,
-            "edit.findNext",
-            json!({}),
-            &mut commands,
-        );
-        key(cmd, Key::L, "edit.goToLine", json!({}), &mut commands);
-        if !focused || !editable {
-            return;
-        }
-        if !app.cache.composing {
-            key(shift, Key::Tab, "edit.outdent", json!({}), &mut commands);
-            key(
-                Modifiers::NONE,
-                Key::Tab,
-                "edit.indent",
-                json!({}),
-                &mut commands,
-            );
-            if plain_enter {
-                key(
-                    Modifiers::NONE,
-                    Key::Enter,
-                    "edit.newline",
-                    json!({}),
-                    &mut commands,
-                );
-            }
-        }
-        // Undo goes through the editor's history, not the text widget's.
-        key(cmd | shift, Key::Z, "edit.redo", json!({}), &mut commands);
-        key(cmd, Key::Y, "edit.redo", json!({}), &mut commands);
-        key(cmd, Key::Z, "edit.undo", json!({}), &mut commands);
-        key(
-            cmd,
-            Key::Slash,
-            "edit.toggleComment",
-            json!({}),
-            &mut commands,
-        );
-        key(
-            shift | alt,
-            Key::ArrowDown,
-            "edit.duplicateLine",
-            json!({}),
-            &mut commands,
-        );
-        key(
-            shift | alt,
-            Key::ArrowUp,
-            "edit.duplicateLine",
-            json!({}),
-            &mut commands,
-        );
-        key(
-            alt,
-            Key::ArrowUp,
-            "edit.moveLineUp",
-            json!({}),
-            &mut commands,
-        );
-        key(
-            alt,
-            Key::ArrowDown,
-            "edit.moveLineDown",
-            json!({}),
-            &mut commands,
-        );
-        key(
-            cmd | shift,
-            Key::K,
-            "edit.deleteLine",
-            json!({}),
-            &mut commands,
-        );
-        if markdown {
-            key(
-                cmd | shift,
-                Key::X,
-                "format.strike",
-                json!({}),
-                &mut commands,
-            );
-            key(
-                cmd | shift,
-                Key::H,
-                "format.highlight",
-                json!({}),
-                &mut commands,
-            );
-            key(cmd, Key::B, "format.bold", json!({}), &mut commands);
-            key(cmd, Key::I, "format.italic", json!({}), &mut commands);
-            key(cmd, Key::K, "format.link", json!({}), &mut commands);
-            key(cmd, Key::E, "format.code", json!({}), &mut commands);
-            key(
-                cmd,
-                Key::Enter,
-                "format.toggleTask",
-                json!({}),
-                &mut commands,
-            );
-            for (k, level) in [
-                (Key::Num0, 0),
-                (Key::Num1, 1),
-                (Key::Num2, 2),
-                (Key::Num3, 3),
-                (Key::Num4, 4),
-                (Key::Num5, 5),
-                (Key::Num6, 6),
-            ] {
-                key(
-                    cmd,
-                    k,
-                    "format.heading",
-                    json!({"level": level}),
-                    &mut commands,
-                );
-            }
-        }
-        if code && !app.cache.composing {
-            // Bracket and quote pairs.
-            i.events.retain(|event| {
-                if let egui::Event::Text(text) = event {
-                    let mut chars = text.chars();
-                    if let (Some(c), None) = (chars.next(), chars.next())
-                        && matches!(c, '(' | '[' | '{' | '"' | '\'' | '`' | ')' | ']' | '}')
-                    {
-                        pairs.push(c);
-                        return false;
-                    }
-                }
-                true
-            });
-        }
-    });
-    for c in pairs {
-        auto_pair(app, c);
-    }
-    for (id, params) in commands {
-        match id {
-            "edit.newline" => {
-                let selection = app.selection();
-                app.apply(edit::newline(&app.text, selection, markdown, &app.indent));
-            }
-            "format.toggleTask" => {
-                let selection = app.selection();
-                let start = edit::line_start(&app.text, selection.head);
-                let line = &app.text[start..edit::line_end(&app.text, selection.head)];
-                let indent = line.len() - line.trim_start().len();
-                let rest = &line[indent..];
-                let marker = ["- [", "* [", "+ ["]
-                    .iter()
-                    .find(|p| rest.starts_with(**p))
-                    .map(|_| start + indent + 2);
-                match marker.and_then(|m| edit::toggle_task(&app.text, m)) {
-                    Some(mut toggle) => {
-                        toggle.selection = selection;
-                        app.apply(toggle);
-                    }
-                    None => run(app, "format.task", json!({})),
-                }
-            }
-            _ => run(app, id, params),
-        }
-    }
-}
-
-fn auto_pair(app: &mut TextApp, c: char) {
-    let selection = app.selection();
-    let range = selection.range();
-    let next = app.text[range.end..].chars().next();
-    let close = match c {
-        '(' => ')',
-        '[' => ']',
-        '{' => '}',
-        other => other,
-    };
-    // Typing a closer that is already there steps over it.
-    if matches!(c, ')' | ']' | '}' | '"' | '\'' | '`') && range.is_empty() && next == Some(c) {
-        app.select(Selection::caret(range.end + c.len_utf8()));
-        return;
-    }
-    let opener = matches!(c, '(' | '[' | '{' | '"' | '\'' | '`');
-    let before = app.text[..range.start].chars().next_back();
-    let quote_inside_word =
-        matches!(c, '"' | '\'' | '`') && before.is_some_and(|b| b.is_alphanumeric());
-    let next_is_word = next.is_some_and(|n| n.is_alphanumeric() || n == '_');
-    let edit = if opener && !range.is_empty() {
-        let inner = app.text[range.clone()].to_owned();
-        let start = range.start + 1;
-        edit::Edit {
-            range: range.clone(),
-            text: format!("{c}{inner}{close}"),
-            selection: Selection::new(start, start + inner.len()),
-        }
-    } else if opener && !quote_inside_word && !next_is_word {
-        edit::Edit {
-            range: range.clone(),
-            text: format!("{c}{close}"),
-            selection: Selection::caret(range.start + 1),
-        }
-    } else {
-        edit::Edit {
-            range: range.clone(),
-            text: c.to_string(),
-            selection: Selection::caret(range.start + c.len_utf8()),
-        }
-    };
-    app.apply(edit);
 }
 
 fn tool(ui: &mut Ui, label: impl Into<egui::WidgetText>, tip: &str) -> bool {
@@ -2086,6 +1810,185 @@ mod tests {
             pressed: true,
             repeat: false,
         }
+    }
+
+    fn replay(
+        kind: Kind,
+        name: &str,
+        initial: &str,
+        events: Vec<egui::Event>,
+    ) -> (TextApp, egui::Context) {
+        let mut app = TextApp::from_bytes(kind, name, initial.as_bytes()).unwrap();
+        let ctx = egui::Context::default();
+        app.select(Selection::caret(initial.len()));
+        for _ in 0..3 {
+            frame(&mut app, &ctx, 900.0, vec![]).drop_without_applying_deltas();
+        }
+        frame(&mut app, &ctx, 900.0, events).drop_without_applying_deltas();
+        (app, ctx)
+    }
+
+    fn typed(text: &str) -> egui::Event {
+        egui::Event::Text(text.into())
+    }
+
+    #[test]
+    fn coalesced_text_and_repeated_enters_keep_every_character_in_order() {
+        let enter = shortcut(Key::Enter, Modifiers::NONE);
+        let events = vec![
+            typed("n"),
+            typed("e"),
+            typed("w"),
+            enter.clone(),
+            typed("中文"),
+            enter.clone(),
+            enter,
+            typed("end"),
+        ];
+        let (mut app, ctx) = replay(Kind::PlainText, "a.txt", "start\n", events);
+        assert_eq!(app.text(), "start\nnew\n中文\n\nend");
+        assert_eq!(app.selection(), Selection::caret(app.text().len()));
+        assert_eq!(app.recovery_snapshot()().unwrap(), app.text().as_bytes());
+        let undo = shortcut(Key::Z, Modifiers::COMMAND);
+        frame(&mut app, &ctx, 900.0, vec![undo.clone(), undo]).drop_without_applying_deltas();
+        assert_eq!(app.text(), "start\nnew\n中文\n");
+        let redo = shortcut(Key::Y, Modifiers::COMMAND);
+        frame(&mut app, &ctx, 900.0, vec![redo.clone(), redo]).drop_without_applying_deltas();
+        assert_eq!(app.text(), "start\nnew\n中文\n\nend");
+    }
+
+    #[test]
+    fn coalesced_pairs_tabs_and_markdown_lists_use_the_live_caret() {
+        let enter = shortcut(Key::Enter, Modifiers::NONE);
+        let (code, _) = replay(
+            Kind::PlainText,
+            "a.rs",
+            "",
+            vec![
+                typed("f"),
+                typed("n"),
+                typed(" "),
+                typed("f"),
+                typed("("),
+                typed("x"),
+                typed(")"),
+                typed(";"),
+            ],
+        );
+        assert_eq!(code.text(), "fn f(x);");
+        let (list, _) = replay(
+            Kind::Markdown,
+            "a.md",
+            "- ",
+            vec![
+                typed("甲"),
+                enter.clone(),
+                typed("乙"),
+                enter.clone(),
+                enter.clone(),
+                typed("完"),
+            ],
+        );
+        assert_eq!(list.text(), "- 甲\n- 乙\n完");
+        let (plain, _) = replay(
+            Kind::PlainText,
+            "a.txt",
+            "",
+            vec![
+                typed("a"),
+                shortcut(Key::Tab, Modifiers::NONE),
+                typed("b"),
+                enter,
+                egui::Event::Paste("third\nfourth".into()),
+                shortcut(Key::Enter, Modifiers::SHIFT),
+            ],
+        );
+        let indent = if plain.indent == "\t" {
+            "\t".to_string()
+        } else {
+            " ".repeat(plain.indent.len() - 1)
+        };
+        assert_eq!(plain.text(), format!("a{indent}b\nthird\nfourth\n"));
+    }
+
+    #[test]
+    fn coalesced_input_does_not_depend_on_where_a_frame_ends() {
+        let enter = shortcut(Key::Enter, Modifiers::NONE);
+        let events = [
+            typed("f"),
+            typed("("),
+            typed("测试"),
+            typed(")"),
+            typed(";"),
+            enter.clone(),
+            typed("g"),
+            enter.clone(),
+            enter.clone(),
+            typed("end"),
+        ];
+        for cut in 0..=events.len() {
+            let (mut app, ctx) = replay(Kind::PlainText, "a.rs", "", events[..cut].to_vec());
+            frame(&mut app, &ctx, 900.0, events[cut..].to_vec()).drop_without_applying_deltas();
+            assert_eq!(app.text(), "f(测试);\ng\n\nend", "frame split at {cut}");
+            assert_eq!(app.selection(), Selection::caret(app.text().len()));
+        }
+        // The frame ends with no modifiers. Only the first Enter toggles the task.
+        let (app, _) = replay(
+            Kind::Markdown,
+            "a.md",
+            "- [ ] ",
+            vec![
+                typed("甲"),
+                shortcut(Key::Enter, Modifiers::COMMAND),
+                enter,
+                typed("乙"),
+            ],
+        );
+        assert_eq!(app.text(), "- [x] 甲\n- [ ] 乙");
+    }
+
+    #[test]
+    fn coalesced_cursor_input_and_ime_go_through_the_text_widget() {
+        let enter = shortcut(Key::Enter, Modifiers::NONE);
+        let (plain, _) = replay(
+            Kind::PlainText,
+            "a.txt",
+            "abc",
+            vec![
+                shortcut(Key::ArrowLeft, Modifiers::NONE),
+                typed("好"),
+                enter.clone(),
+                typed("x"),
+            ],
+        );
+        assert_eq!(plain.text(), "ab好\nxc");
+        let (plain, _) = replay(
+            Kind::PlainText,
+            "a.txt",
+            "abc",
+            vec![
+                shortcut(Key::Backspace, Modifiers::NONE),
+                enter.clone(),
+                typed("d"),
+            ],
+        );
+        assert_eq!(plain.text(), "ab\nd");
+        let (ime, _) = replay(
+            Kind::PlainText,
+            "a.txt",
+            "",
+            vec![
+                egui::Event::Ime(egui::ImeEvent::Preedit {
+                    text: "zhong".into(),
+                    active_range_chars: None,
+                }),
+                enter.clone(),
+                egui::Event::Ime(egui::ImeEvent::Commit("中".into())),
+                enter,
+                typed("文"),
+            ],
+        );
+        assert_eq!(ime.text(), "中\n文");
     }
 
     #[test]
