@@ -391,3 +391,102 @@ fn recovery_never_follows_links_to_a_draft_manifest_lock_or_directory() {
         assert!(original.is_symlink());
     }
 }
+
+#[test]
+fn old_and_new_locations_share_locks_and_keep_every_complete_copy() {
+    let root = tempfile::tempdir().unwrap();
+    let legacy = root.path().join("old");
+    let current = root.path().join("new");
+    let ids = tabs(3);
+    let mut old = Recovery::open(&legacy).unwrap();
+    let mut new = Recovery::open(&current).unwrap();
+    old.copy(
+        ids[0],
+        DocumentKind::PlainText,
+        "旧稿.txt",
+        None,
+        bytes(b"old"),
+        Instant::now(),
+    );
+    new.copy(
+        ids[1],
+        DocumentKind::PlainText,
+        "新稿.txt",
+        None,
+        bytes(b"new"),
+        Instant::now(),
+    );
+    old.flush();
+    new.flush();
+    let both = || Recovery::open_with_previous(&current, Some(&legacy)).unwrap();
+    assert!(both().found().is_empty());
+    old.crash();
+    new.crash();
+    let mut next = both();
+    assert_eq!(next.found().len(), 2);
+    assert!(Recovery::open(&legacy).unwrap().found().is_empty());
+    assert!(both().found().is_empty());
+    let previous = next
+        .found()
+        .iter()
+        .find(|e| e.manifest.title == "旧稿.txt")
+        .unwrap()
+        .clone();
+    next.adopt(ids[2], &previous).unwrap();
+    assert!(!previous.file.exists());
+    next.crash();
+    let mut recovered = both();
+    assert_eq!(recovered.found().len(), 2);
+    for entry in recovered.found() {
+        assert!(entry.file.starts_with(&current));
+        let expected = if entry.manifest.title == "旧稿.txt" {
+            b"old"
+        } else {
+            b"new"
+        };
+        assert_eq!(std::fs::read(&entry.file).unwrap(), expected);
+    }
+    recovered.clear_found();
+    assert!(both().found().is_empty());
+}
+
+#[test]
+fn copying_a_manifest_does_not_clobber_an_existing_file() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("first.json");
+    let dest = root.path().join("second.json");
+    std::fs::write(&source, b"first").unwrap();
+    std::fs::write(&dest, b"second").unwrap();
+    assert!(copy_new(&source, &dest).is_err());
+    assert_eq!(std::fs::read(&dest).unwrap(), b"second");
+    assert_eq!(std::fs::read(&source).unwrap(), b"first");
+    assert_eq!(root.path().read_dir().unwrap().count(), 2);
+}
+
+#[test]
+fn normal_exit_only_removes_the_draft_format_owned_by_its_tab() {
+    let root = tempfile::tempdir().unwrap();
+    let id = tabs(1)[0];
+    let mut run = Recovery::open(root.path()).unwrap();
+    let dir = run.dir().to_owned();
+    let same_id = dir.join(format!("{}.xlsx", id.get()));
+    let notes = dir.join("other").join("notes.txt");
+    std::fs::create_dir(dir.join("other")).unwrap();
+    std::fs::write(&notes, b"keep notes").unwrap();
+    std::fs::write(&same_id, b"keep workbook").unwrap();
+    run.copy(
+        id,
+        DocumentKind::PlainText,
+        "a.txt",
+        None,
+        bytes(b"draft"),
+        Instant::now(),
+    );
+    // Deliberately leave the write pending. Its removal must run afterwards.
+    drop(run);
+    assert!(!dir.join(format!("{}.txt", id.get())).exists());
+    assert!(!dir.join(format!("{}.json", id.get())).exists());
+    assert!(!dir.join(LOCK).exists());
+    assert_eq!(std::fs::read(notes).unwrap(), b"keep notes");
+    assert_eq!(std::fs::read(same_id).unwrap(), b"keep workbook");
+}

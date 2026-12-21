@@ -85,6 +85,14 @@ pub fn tr(text: &str) -> &str {
         "打开文件" => "Open File",
         "无法打开文件" => "Could not open file",
         "办公文件" => "Office files",
+        "搜索标签 (Ctrl+Shift+O)" => "Search Tabs (Ctrl+Shift+O)",
+        "搜索标签 (⇧⌘O)" => "Search Tabs (⇧⌘O)",
+        "搜索已打开的文件名或目录…" => "Find open tabs by name or folder…",
+        "清除搜索" => "Clear Search",
+        "没有匹配的标签" => "No matching tabs",
+        "↑ ↓ 选择    Enter 切换    Esc 取消" => {
+            "↑ ↓ Select    Enter Switch    Esc Cancel"
+        }
         "关闭其他标签" => "Close Other Tabs",
         "关闭标签" => "Close Tab",
         "新建文件" => "New File",

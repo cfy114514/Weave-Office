@@ -1,4 +1,9 @@
 mod save;
+mod storage;
+#[cfg(test)]
+mod tab_bar_perf;
+mod tab_search;
+mod tabs;
 
 use crate::language::{self, UiLanguage, tr};
 use crate::{
@@ -119,6 +124,7 @@ pub struct WeaveApp {
     /// One font set for all open editors; see [`crate::font_set`].
     fonts: crate::font_set::FontSet,
     tab_scroll: f32,
+    tab_search: Option<tab_search::Search>,
     reveal_tab: Option<TabId>,
     control_click: bool,
     #[cfg(target_os = "macos")]
@@ -131,7 +137,8 @@ impl WeaveApp {
         self.new_picker || self.blocking_dialog_open()
     }
     fn blocking_dialog_open(&self) -> bool {
-        self.restore_prompt
+        self.tab_search.is_some()
+            || self.restore_prompt
             || self.save_conflict.is_some()
             || self.close_plan.is_some()
             || self.preferences
@@ -146,10 +153,7 @@ impl WeaveApp {
             .is_some_and(|document| document.editor.blocks_host_navigation())
     }
     pub fn new(cc: &eframe::CreationContext<'_>, files: Vec<PathBuf>) -> Self {
-        let settings = std::fs::read(settings_path())
-            .ok()
-            .and_then(|b| serde_json::from_slice::<Settings>(&b).ok())
-            .unwrap_or_default();
+        let settings = storage::current().load();
         language::set_current(settings.language);
         // One scan of the installed fonts serves every editor's font lists and lookups.
         weave_system_fonts::start_scan();
@@ -188,6 +192,7 @@ impl WeaveApp {
             ui_font,
             fonts,
             tab_scroll: 0.0,
+            tab_search: None,
             reveal_tab: None,
             control_click: false,
             #[cfg(target_os = "macos")]
@@ -198,10 +203,14 @@ impl WeaveApp {
     /// Keep copies of unsaved documents for after a crash, and offer the copies a crashed run
     /// left. Off unless the application turns it on (tests construct the app without it).
     pub fn enable_recovery(&mut self) {
-        self.enable_recovery_in(&crate::recovery::default_root(&settings_path()));
+        let explicit = std::env::var_os("WEAVE_RECOVERY_DIR").map(PathBuf::from);
+        self.install_recovery(storage::current().open_recovery(explicit));
     }
     pub fn enable_recovery_in(&mut self, root: &Path) {
-        match crate::recovery::Recovery::open(root) {
+        self.install_recovery(crate::recovery::Recovery::open(root));
+    }
+    fn install_recovery(&mut self, result: std::io::Result<crate::recovery::Recovery>) {
+        match result {
             Ok(recovery) => {
                 self.restore_prompt = !recovery.found().is_empty();
                 self.recovery = Some(recovery);
@@ -630,6 +639,7 @@ impl WeaveApp {
         let mut deferred_opens = VecDeque::new();
         let mut processed_action = false;
         while self.close_plan.is_none()
+            && self.tab_search.is_none()
             && self.file_dialogs.is_empty()
             && self.error.is_none()
             && self.save_conflict.is_none()
@@ -1076,6 +1086,11 @@ impl WeaveApp {
         ctx.input_mut(|i| {
             // Office 风格文件快捷键：F12 另存为，Shift+F12 保存，Ctrl/⌘+F4 关闭当前文档。
             for (modifiers, key, action) in [
+                (
+                    egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+                    Key::O,
+                    10,
+                ),
                 (egui::Modifiers::COMMAND, Key::O, 0),
                 (egui::Modifiers::COMMAND, Key::N, 1),
                 (egui::Modifiers::COMMAND | egui::Modifiers::SHIFT, Key::S, 3),
@@ -1164,6 +1179,7 @@ impl WeaveApp {
                 6 => self.preferences = true,
                 7 | 8 => self.next_tab(action == 8),
                 9 => self.begin_print(ctx),
+                10 => self.start_tab_search(ctx),
                 _ => {}
             }
         }
@@ -1658,212 +1674,14 @@ impl WeaveApp {
                 let blocked = self.blocking_dialog_open() || self.editor_blocks_host_navigation();
                 let (_, close, bar) = crate::theme::window_bar(ui, |ui| {
                     ui.add_enabled_ui(!blocked, |ui| {
-                        let tabs: Vec<_> = self
-                            .host
-                            .workspace
-                            .tabs()
-                            .iter()
-                            .map(|t| (t.id, t.kind, t.title.clone(), t.is_dirty()))
-                            .collect();
-                        if tabs.is_empty() {
-                            ui.label(RichText::new("Weave Office").size(13.0));
-                            ui.add_space(12.0);
-                        } else {
-                            let width = (ui.available_width() - 50.0).max(60.0);
-                            let area = egui::ScrollArea::horizontal()
-                                .id_salt("file-tabs")
-                                .max_width(width)
-                                .scroll_bar_visibility(
-                                    egui::scroll_area::ScrollBarVisibility::AlwaysHidden,
-                                )
-                                .animated(false)
-                                .horizontal_scroll_offset(self.tab_scroll)
-                                .show(ui, |ui| {
-                                    ui.horizontal(|ui| {
-                                        ui.spacing_mut().item_spacing.x = 2.0;
-                                        for (id, kind, title, dirty) in tabs {
-                                            let selected = self.host.workspace.active() == Some(id);
-                                            let (rect, _) = ui.allocate_exact_size(
-                                                egui::vec2(198.0, 28.0),
-                                                egui::Sense::hover(),
-                                            );
-                                            let body = egui::Rect::from_min_max(
-                                                rect.min,
-                                                rect.max - egui::vec2(28.0, 0.0),
-                                            );
-                                            let caption = format!(
-                                                "{}{}",
-                                                short_title(&title),
-                                                if dirty { " •" } else { "" }
-                                            );
-                                            let response = ui.interact(
-                                                body,
-                                                ui.scope_id().with(("file-tab", id)),
-                                                egui::Sense::click_and_drag(),
-                                            );
-                                            response.widget_info(|| {
-                                                egui::WidgetInfo::labeled(
-                                                    egui::Role::Button,
-                                                    ui.is_enabled(),
-                                                    &caption,
-                                                )
-                                            });
-                                            let fill = if selected {
-                                                ui.visuals().window_fill()
-                                            } else if response.hovered() {
-                                                ui.visuals().widgets.hovered.weak_bg_fill
-                                            } else {
-                                                Color32::TRANSPARENT
-                                            };
-                                            ui.painter().rect_filled(
-                                                rect,
-                                                egui::CornerRadius {
-                                                    nw: 5,
-                                                    ne: 5,
-                                                    sw: 0,
-                                                    se: 0,
-                                                },
-                                                fill,
-                                            );
-                                            if !selected {
-                                                ui.painter().vline(
-                                                    rect.right(),
-                                                    rect.y_range().shrink(6.0),
-                                                    ui.visuals().widgets.noninteractive.bg_stroke,
-                                                );
-                                            }
-                                            let icon_rect = egui::Rect::from_center_size(
-                                                egui::pos2(rect.left() + 17.0, rect.center().y),
-                                                egui::vec2(20.0, 20.0),
-                                            );
-                                            crate::icons::document(ui.painter(), icon_rect, kind);
-                                            let icon_response = ui.interact(
-                                                icon_rect,
-                                                ui.scope_id().with(("file-icon", id)),
-                                                egui::Sense::hover(),
-                                            );
-                                            icon_response.widget_info(|| {
-                                                egui::WidgetInfo::labeled(
-                                                    egui::Role::Image,
-                                                    true,
-                                                    tr("{kind}图标")
-                                                        .replace("{kind}", kind_name(kind)),
-                                                )
-                                            });
-                                            let mut job = egui::text::LayoutJob::simple(
-                                                caption,
-                                                egui::FontId::proportional(13.0),
-                                                ui.visuals().text_color(),
-                                                body.width() - 38.0,
-                                            );
-                                            job.wrap.max_rows = 1;
-                                            job.wrap.break_anywhere = true;
-                                            let galley = ui.painter().layout_job(job);
-                                            ui.painter().galley(
-                                                egui::pos2(
-                                                    rect.left() + 32.0,
-                                                    rect.center().y - galley.size().y / 2.0,
-                                                ),
-                                                galley,
-                                                ui.visuals().text_color(),
-                                            );
-                                            if response.clicked() {
-                                                self.actions.push_back(Action::Activate(id));
-                                            }
-                                            response.dnd_set_drag_payload(id);
-                                            if let Some(from) =
-                                                response.dnd_release_payload::<TabId>()
-                                            {
-                                                self.actions.push_back(Action::Reorder(*from, id));
-                                            }
-                                            response.context_menu(|ui| {
-                                                if ui.button(tr("关闭")).clicked() {
-                                                    self.actions
-                                                        .push_back(Action::Close(vec![id], false));
-                                                    ui.close();
-                                                }
-                                                if ui.button(tr("关闭其他标签")).clicked() {
-                                                    let ids = self
-                                                        .host
-                                                        .workspace
-                                                        .tabs()
-                                                        .iter()
-                                                        .filter(|t| t.id != id)
-                                                        .map(|t| t.id)
-                                                        .collect();
-                                                    self.actions
-                                                        .push_back(Action::Close(ids, false));
-                                                    ui.close();
-                                                }
-                                                if ui.button(tr("在右侧打开")).clicked() {
-                                                    self.actions.push_back(Action::Split(
-                                                        crate::panes::SplitAxis::LeftRight,
-                                                        Some(id),
-                                                        None,
-                                                    ));
-                                                    ui.close();
-                                                }
-                                                if ui.button(tr("在下方打开")).clicked() {
-                                                    self.actions.push_back(Action::Split(
-                                                        crate::panes::SplitAxis::TopBottom,
-                                                        Some(id),
-                                                        None,
-                                                    ));
-                                                    ui.close();
-                                                }
-                                            });
-                                            response.on_hover_text(&title);
-                                            let close_rect = egui::Rect::from_min_max(
-                                                egui::pos2(rect.right() - 28.0, rect.top()),
-                                                rect.max,
-                                            );
-                                            let close = ui.interact(
-                                                close_rect,
-                                                ui.scope_id().with(("file-close", id)),
-                                                egui::Sense::click(),
-                                            );
-                                            close.widget_info(|| {
-                                                egui::WidgetInfo::labeled(
-                                                    egui::Role::Button,
-                                                    ui.is_enabled(),
-                                                    tr("关闭 {title}").replace("{title}", &title),
-                                                )
-                                            });
-                                            if close.hovered() {
-                                                ui.painter().rect_filled(
-                                                    close_rect.shrink(4.0),
-                                                    3,
-                                                    ui.visuals().widgets.hovered.weak_bg_fill,
-                                                );
-                                            }
-                                            crate::icons::paint(
-                                                ui.painter(),
-                                                egui::Rect::from_center_size(
-                                                    close_rect.center(),
-                                                    egui::vec2(13.0, 13.0),
-                                                ),
-                                                crate::icons::Icon::Close,
-                                                ui.visuals().weak_text_color(),
-                                            );
-                                            if close.on_hover_text(tr("关闭标签")).clicked() {
-                                                self.actions
-                                                    .push_back(Action::Close(vec![id], false));
-                                            }
-                                            if self.reveal_tab == Some(id) {
-                                                ui.scroll_to_rect(rect, Some(egui::Align::Center));
-                                            }
-                                        }
-                                    });
-                                });
-                            self.tab_scroll = area.state.clamped_offset().x;
-                            self.reveal_tab = None;
-                        }
+                        self.file_tabs(ui);
                         let new_file = crate::new_document::button(ui, self.new_picker);
                         self.new_anchor = Some((new_file.rect, ui.layer_id(), new_file.id));
                         if new_file.clicked() {
                             self.new_picker = !self.new_picker;
                         }
                         ui.add_enabled_ui(!self.host.workspace.tabs().is_empty(), |ui| {
+                            self.tab_search_button(ui);
                             ui.menu_button(tr("分屏"), |ui| {
                                 let mac = ui.ctx().os().is_mac();
                                 if ui
@@ -2052,6 +1870,9 @@ impl WeaveApp {
             });
     }
     fn dialogs(&mut self, ctx: &egui::Context) {
+        if self.show_tab_search(ctx) {
+            return;
+        }
         if self.error.is_none() && self.save_conflict.is_some() {
             self.conflict_dialog(ctx);
             return;
@@ -2498,7 +2319,7 @@ impl eframe::App for WeaveApp {
         }
     }
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        if let Err(error) = self.settings.save(&settings_path()) {
+        if let Err(error) = self.settings.save(&storage::current().settings) {
             eprintln!("cannot save settings: {error}");
         }
     }
@@ -2585,12 +2406,6 @@ fn frozen_editor_input(ctx: &egui::Context, draw: impl FnOnce()) {
     });
     draw();
     ctx.input_mut(|input| *input = original);
-}
-fn settings_path() -> PathBuf {
-    std::env::var_os("HOME")
-        .map(PathBuf::from)
-        .unwrap_or_else(std::env::temp_dir)
-        .join("Library/Application Support/Weave Office/settings.json")
 }
 fn kinds() -> [DocumentKind; 7] {
     [
@@ -4177,6 +3992,7 @@ mod tests {
             ui_font: None,
             fonts: crate::font_set::FontSet::new(egui::FontDefinitions::default()),
             tab_scroll: 0.0,
+            tab_search: None,
             reveal_tab: None,
             control_click: false,
             #[cfg(target_os = "macos")]
@@ -5592,11 +5408,7 @@ mod tests {
             "年度经营分析与客户回访计划 English"
         )));
         let tab = replay.app.host.workspace.tab(id).unwrap();
-        let caption = format!(
-            "{}{}",
-            short_title(&tab.title),
-            if tab.is_dirty() { " •" } else { "" }
-        );
+        let caption = format!("{}{}", tab.title, if tab.is_dirty() { " •" } else { "" });
         let body = replay.widget_rect(&caption);
         let new_file = replay.widget_rect("新建文件");
         let update = replay
@@ -5669,6 +5481,102 @@ mod tests {
             icon.top() >= complete_tab.top() && icon.bottom() <= complete_tab.bottom(),
             "active icon leaves the title-bar row: {icon:?}, tab {complete_tab:?}"
         );
+    }
+
+    #[test]
+    fn crowded_tabs_leave_room_for_actions_and_only_render_visible_buttons() {
+        let mut host = Host::default();
+        for i in 0..240 {
+            host.workspace
+                .add(DocumentKind::Markdown, format!("Report {i:03}.md"), None)
+                .unwrap();
+        }
+        let mut replay = ShellPointerReplay::new(host);
+        replay.app.reveal_tab = replay.app.host.workspace.active();
+        replay.frame(Vec::new());
+        replay.frame(Vec::new());
+        let visible = replay
+            .output
+            .platform_output
+            .accesskit_update
+            .as_ref()
+            .unwrap()
+            .nodes
+            .iter()
+            .filter(|(_, node)| {
+                node.role() == egui::accesskit::Role::Button
+                    && node.label().is_some_and(|s| s.starts_with("Report "))
+            })
+            .count();
+        assert!((4..=6).contains(&visible), "{visible} tab buttons");
+        let last = replay.widget_rect("关闭 Report 239.md");
+        let new_file = replay.widget_rect("新建文件");
+        assert!(last.right() <= new_file.left());
+        if !cfg!(target_os = "macos") {
+            let search = replay.widget_rect("搜索标签 (Ctrl+Shift+O)");
+            let split = replay.widget_rect("分屏");
+            let minimize = replay.widget_rect("最小化窗口");
+            assert!(new_file.right() <= search.left());
+            assert!(search.right() <= split.left());
+            assert!(split.right() <= minimize.left());
+        }
+    }
+
+    #[test]
+    fn open_tab_search_defers_external_open_and_respects_host_modals() {
+        let mut host = Host::default();
+        let original = host.new_document(DocumentKind::PlainText).unwrap();
+        let mut app = test_app(host);
+        let ctx = egui::Context::default();
+        let shortcut = egui::Event::Key {
+            key: Key::O,
+            physical_key: Some(Key::O),
+            pressed: true,
+            repeat: false,
+            modifiers: egui::Modifiers::COMMAND | egui::Modifiers::SHIFT,
+        };
+        for blocked in [true, false] {
+            app.preferences = blocked;
+            ctx.begin_pass(egui::RawInput {
+                events: vec![shortcut.clone()],
+                ..Default::default()
+            });
+            app.shortcuts(&ctx);
+            assert_eq!(app.tab_search.is_none(), blocked);
+            assert!(ctx.input(|i| i.events.is_empty()));
+            ctx.end_pass().textures_delta.clear();
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("another.md");
+        std::fs::write(&path, "hello").unwrap();
+        app.actions.push_back(Action::OpenExternal(path.clone()));
+        app.process_actions(&ctx);
+        assert_eq!(app.host.workspace.active(), Some(original));
+        assert_eq!(app.actions.len(), 1);
+        ctx.run_ui(
+            egui::RawInput {
+                events: vec![egui::Event::Key {
+                    key: Key::Escape,
+                    physical_key: Some(Key::Escape),
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                }],
+                ..Default::default()
+            },
+            |ui| app.dialogs(ui.ctx()),
+        )
+        .textures_delta
+        .clear();
+        assert!(app.tab_search.is_none());
+        app.process_actions(&ctx);
+        assert_eq!(app.host.workspace.tabs().len(), 2);
+        let active = app.host.workspace.active().unwrap();
+        assert_eq!(
+            app.host.path(active),
+            Some(path.canonicalize().unwrap().as_path())
+        );
+        assert!(!app.host.dirty(original));
     }
 
     #[test]

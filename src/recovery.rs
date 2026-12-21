@@ -66,13 +66,15 @@ enum Task {
         snapshot: Snapshot,
         completed: mpsc::Sender<bool>,
     },
-    Remove(u64),
+    Remove(u64, DocumentKind),
     Flush(mpsc::Sender<()>),
     Stop,
 }
 
 #[derive(Default)]
 struct TabState {
+    /// The editor owns only this tab's document and manifest.
+    kind: Option<DocumentKind>,
     /// A change or a failed write needs another attempt.
     touched: bool,
     /// At most one autosave snapshot per tab waits on the worker. A late
@@ -120,8 +122,26 @@ impl Recovery {
     /// Start this run's folder under `root`, and collect the copies runs that are no longer
     /// running left there.
     pub fn open(root: &Path) -> std::io::Result<Self> {
+        Self::open_with_previous(root, None)
+    }
+
+    /// Only the new directory receives snapshots. Claim old drafts with the
+    /// same locks as the previous version so a running instance keeps its files.
+    pub(crate) fn open_with_previous(
+        root: &Path,
+        previous: Option<&Path>,
+    ) -> std::io::Result<Self> {
         std::fs::create_dir_all(root)?;
-        let (found, stale) = previous_runs(root);
+        let (mut found, mut stale) = previous_runs(root);
+        if let Some(old) = previous
+            && old != root
+            && old.symlink_metadata().is_ok_and(|m| m.is_dir())
+        {
+            let (drafts, runs) = previous_runs(old);
+            found.extend(drafts);
+            stale.extend(runs);
+            found.sort_by_key(|entry| entry.manifest.written_ms);
+        }
         let mut builder = tempfile::Builder::new();
         builder.prefix("run-");
         #[cfg(unix)]
@@ -175,6 +195,9 @@ impl Recovery {
             if std::fs::read_dir(&run.dir).is_ok_and(|mut entries| {
                 entries.all(|entry| entry.is_ok_and(|entry| entry.file_name() == LOCK))
             }) {
+                // Windows may defer deletion while the handle is open. All
+                // recognized manifests are gone before releasing this lock.
+                drop(run._lock);
                 let _ = std::fs::remove_file(run.dir.join(LOCK));
                 let _ = std::fs::remove_dir(&run.dir);
             }
@@ -191,16 +214,15 @@ impl Recovery {
             .extension()
             .ok_or_else(|| std::io::Error::other("missing recovery format"))?;
         let target = name.with_extension(ext);
-        if std::fs::hard_link(&found.file, &target).is_err() {
-            let mut temporary = tempfile::NamedTempFile::new_in(&self.dir)?;
-            std::io::copy(&mut File::open(&found.file)?, &mut temporary)?;
-            temporary.as_file().sync_all()?;
-            temporary.persist_noclobber(&target)?;
+        let manifest = found.file.with_extension("json");
+        let new_manifest = name.with_extension("json");
+        if !found.file.symlink_metadata()?.is_file() || !manifest.symlink_metadata()?.is_file() {
+            return Err(std::io::Error::other("the recovery copy changed"));
         }
-        if let Err(error) = std::fs::rename(
-            found.file.with_extension("json"),
-            name.with_extension("json"),
-        ) {
+        if std::fs::hard_link(&found.file, &target).is_err() {
+            copy_new(&found.file, &target)?;
+        }
+        if let Err(error) = move_manifest(&manifest, &new_manifest) {
             let _ = std::fs::remove_file(&target);
             return Err(error);
         }
@@ -208,6 +230,7 @@ impl Recovery {
         self.tabs.insert(
             tab,
             TabState {
+                kind: found.manifest.document_kind(),
                 last: Some(Instant::now()),
                 ..Default::default()
             },
@@ -273,6 +296,7 @@ impl Recovery {
         let state = self.tabs.entry(tab).or_default();
         let (completed, pending) = mpsc::channel();
         state.pending = Some(pending);
+        state.kind = Some(kind);
         state.touched = false;
         state.last = Some(now);
         let manifest = Manifest {
@@ -301,12 +325,8 @@ impl Recovery {
 
     /// Remove `tab`'s copy: it was saved, closed or discarded.
     pub fn forget(&mut self, tab: TabId) {
-        if self
-            .tabs
-            .remove(&tab)
-            .is_some_and(|state| state.last.is_some())
-        {
-            let _ = self.tasks.send(Task::Remove(tab.get()));
+        if let Some(kind) = self.tabs.remove(&tab).and_then(|state| state.kind) {
+            let _ = self.tasks.send(Task::Remove(tab.get(), kind));
         }
     }
 
@@ -320,8 +340,8 @@ impl Recovery {
             if open(tab) {
                 return true;
             }
-            if state.last.is_some() {
-                let _ = self.tasks.send(Task::Remove(tab.get()));
+            if let Some(kind) = state.kind {
+                let _ = self.tasks.send(Task::Remove(tab.get(), kind));
             }
             false
         });
@@ -359,11 +379,20 @@ impl Recovery {
 impl Drop for Recovery {
     /// A normal exit: nothing needs recovering.
     fn drop(&mut self) {
-        self.stop_worker();
-        if !std::thread::panicking() && !self.dir.as_os_str().is_empty() {
-            let _ = std::fs::remove_dir_all(&self.dir);
+        let clean = !std::thread::panicking()
+            && !self.dir.as_os_str().is_empty()
+            && self.dir.symlink_metadata().is_ok_and(|m| m.is_dir());
+        if clean {
+            // Queue removals behind any pending saves. Never recursively
+            // delete a run directory, even when this instance created it.
+            self.retain_open(|_| false);
         }
+        self.stop_worker();
         self.lock = None;
+        if clean {
+            let _ = std::fs::remove_file(self.dir.join(LOCK));
+            let _ = std::fs::remove_dir(&self.dir);
+        }
     }
 }
 
@@ -411,13 +440,11 @@ fn work(dir: &Path, tasks: mpsc::Receiver<Task>, errors: mpsc::Sender<String>) {
                     let _ = errors.send(format!("{}: {error}", manifest.title));
                 }
             }
-            Task::Remove(tab) => {
+            Task::Remove(tab, kind) => {
                 written.remove(&tab);
                 let _ = std::fs::remove_file(dir.join(format!("{tab}.json")));
-                for kind in kinds() {
-                    let ext = crate::host::extension(kind);
-                    let _ = std::fs::remove_file(dir.join(format!("{tab}.{ext}")));
-                }
+                let ext = crate::host::extension(kind);
+                let _ = std::fs::remove_file(dir.join(format!("{tab}.{ext}")));
             }
             Task::Flush(done) => {
                 let _ = done.send(());
@@ -435,6 +462,30 @@ fn fingerprint(bytes: &[u8], manifest: &Manifest) -> u64 {
     manifest.origin.hash(&mut hasher);
     bytes.hash(&mut hasher);
     hasher.finish()
+}
+
+fn copy_new(source: &Path, target: &Path) -> std::io::Result<()> {
+    let parent = target
+        .parent()
+        .ok_or_else(|| std::io::Error::other("missing recovery folder"))?;
+    let mut temporary = tempfile::NamedTempFile::new_in(parent)?;
+    std::io::copy(&mut File::open(source)?, &mut temporary)?;
+    temporary.as_file().sync_all()?;
+    temporary.persist_noclobber(target)?;
+    Ok(())
+}
+
+fn move_manifest(source: &Path, target: &Path) -> std::io::Result<()> {
+    match std::fs::rename(source, target) {
+        Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
+            // A custom state directory can be on a different volume. Keep
+            // the previous pair discoverable until the new pair is complete.
+            copy_new(source, target)?;
+            let _ = std::fs::remove_file(source);
+            Ok(())
+        }
+        result => result,
+    }
 }
 
 fn write_atomically(path: &Path, bytes: &[u8]) -> Result<(), String> {

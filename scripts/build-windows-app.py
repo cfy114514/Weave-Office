@@ -155,7 +155,8 @@ def main() -> None:
         verify_pe(executable, machine)
         if args.test_host and arch == "x64":
             test_env = dict(build_env, PDFCRAFT_SYSTEM_FONTS="0", RUST_TEST_THREADS="2")
-            for tests in (["--lib", "host::save::tests::"],
+            for tests in (["--lib", "--", "host::save::tests::", "app::storage::tests::",
+                           "app::tab_search::tests::", "app::tests::crowded_", "recovery::tests::"],
                           ["--test", "host_integration", "--test", "hosted_views"]):
                 subprocess.run([*cargo, "test", *options, *tests],
                                cwd=ROOT, env=test_env, check=True)
