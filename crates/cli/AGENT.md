@@ -49,6 +49,7 @@ commands drive the same engines as the editors, so files look exactly as they wi
 weave-office create  <file> [--template NAME] [--force]
 weave-office info    <file>
 weave-office view    <file> [outline|text|json]
+weave-office view    <file> cells [path]
 weave-office get     <file> <path>
 weave-office set     <file> <path> key=value ...
 weave-office add     <file> <parent> --type T [key=value ...] [--after PATH|--before PATH|--index N]
@@ -178,3 +179,22 @@ weave-office view in.pdf text
 
 Check the result with `view <file> outline`, `get`, or `export <file> out.png` and look at
 the picture.
+
+## Reading large or sparse spreadsheets
+
+```sh
+weave-office view report.xlsx cells --json
+weave-office view report.xlsx cells '/sheet[1]/A1:XFD1048576' --json
+weave-office view report.xlsx cells '/Sales/B2:C100' --json
+```
+
+Use `cells` for a workbook, a single sheet or a rectangle. It returns `count` and
+`sheets`. Each sheet has a name, a path, the requested or used range and a row-major
+list of cells. Each entry has an address (`cell`), a reusable `path`, the engine
+`value`, formatted `text` and a `formula` or null. This includes calculated spill
+values and skips blank positions, styles without data, comments and pictures without
+a value. Use `get` for metadata such as styles or comments. An empty sheet has no
+entries. Split requests by range if they exceed 100,000 populated cells.
+
+For rectangular tab-separated output, `view report.xlsx text` includes the empty
+positions and keeps the existing limit of 1,000,000 positions per sheet.

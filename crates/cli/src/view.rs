@@ -97,12 +97,20 @@ pub(crate) fn out_of_range(what: &str, n: usize, count: usize) -> CliError {
 
 /// The node at `path`.
 pub fn get(doc: &mut Doc, path: &str) -> Result<Value, CliError> {
+    get_with(doc, path, None)
+}
+
+pub(crate) fn get_with(
+    doc: &mut Doc,
+    path: &str,
+    lookup: Option<&mut word::Lookup>,
+) -> Result<Value, CliError> {
     let steps = parse_path(path)?;
     if steps.is_empty() {
         return doc.inspect();
     }
     match doc.kind() {
-        Kind::Word => word::get(doc, path, &steps),
+        Kind::Word => word::get(doc, path, &steps, lookup),
         Kind::Sheet => sheet::get(doc, path, &steps),
         Kind::Slides => slides::get(doc, path, &steps),
         Kind::Pdf => pdf_get(doc, path, &steps),
@@ -195,33 +203,7 @@ fn clip(s: &str, n: usize) -> String {
 /// section per slide).
 pub fn text(doc: &mut Doc) -> Result<String, CliError> {
     match doc.kind() {
-        Kind::Sheet => {
-            let mut out = Vec::new();
-            let names: Vec<_> = sheet::workbook(doc)?
-                .sheets
-                .iter()
-                .map(|s| s.name.clone())
-                .collect();
-            for name in names {
-                let v = doc.execute("sheet.read", json!({"sheet": name, "formatted": true}))?;
-                out.push(format!("## {name}"));
-                for row in v
-                    .get("values")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                {
-                    let cells: Vec<String> = row
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .map(cell_text)
-                        .collect();
-                    out.push(cells.join("\t"));
-                }
-            }
-            Ok(out.join("\n"))
-        }
+        Kind::Sheet => sheet::text(doc),
         Kind::Slides => {
             let mut out = Vec::new();
             for i in 0..slides::deck(doc)?.slides.len() {
@@ -252,14 +234,6 @@ fn collect_shape_text(shapes: Option<&Value>, out: &mut Vec<String>) {
             out.push(t.to_string());
         }
         collect_shape_text(sh.get("children"), out);
-    }
-}
-
-fn cell_text(v: &Value) -> String {
-    match v {
-        Value::Null => String::new(),
-        Value::String(s) => s.clone(),
-        other => other.to_string(),
     }
 }
 

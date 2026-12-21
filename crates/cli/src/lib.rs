@@ -39,6 +39,7 @@ Usage: weave-office <command> [arguments] [--json]
 Reading
   info     <file>                       File facts: kind, pages/sheets/slides, metadata
   view     <file> [outline|text|json]   Outline with paths (default), plain text, or the full structure
+  view     <file> cells [path]          Populated cells only. Optional sheet or range path
   get      <file> <path>                One node: /body/p[3]  /Sheet1/A1:C5  /slide[2]/shape[1]  /page[4]
 
 Changing
@@ -600,6 +601,13 @@ fn create(o: &Opts) -> Result<Reply, CliError> {
 fn view_cmd(o: &Opts) -> Result<Reply, CliError> {
     let mut doc = open(o, 1)?;
     let mode = o.positional.get(2).map(String::as_str).unwrap_or("outline");
+    if mode == "cells" {
+        o.no_more(4)?;
+        return Ok(Reply::data(view::sheet::cells(
+            &doc,
+            o.positional.get(3).map(String::as_str),
+        )?));
+    }
     o.no_more(3)?;
     match mode {
         "outline" => {
@@ -626,7 +634,7 @@ fn view_cmd(o: &Opts) -> Result<Reply, CliError> {
         }
         "json" | "inspect" | "tree" => Ok(Reply::data(doc.inspect()?)),
         other => Err(CliError::usage(format!("unknown view `{other}`"))
-            .suggest("views: outline, text, json")),
+            .suggest("views: outline, text, json, cells")),
     }
 }
 
@@ -831,6 +839,7 @@ fn batch_cmd(o: &Opts, input: &mut dyn Read) -> Result<Reply, CliError> {
     let mut lines = Vec::new();
     let mut failed = 0usize;
     let mut first_failure = None;
+    let mut lookup = view::word::Lookup::default();
     for (n, item) in items.into_iter().enumerate() {
         let index = n + 1;
         let label = item.label();
@@ -840,7 +849,7 @@ fn batch_cmd(o: &Opts, input: &mut dyn Read) -> Result<Reply, CliError> {
             }
             continue;
         }
-        match item.apply(&mut doc) {
+        match item.apply(&mut doc, &mut lookup) {
             Ok(v) if o.json => {
                 let mut row = json!({"index":index,"command":label,"status":"ok"});
                 row["result"] = v;
@@ -946,13 +955,18 @@ impl Item {
             Item::Remove(p) => format!("remove {p}"),
         }
     }
-    fn apply(self, doc: &mut Doc) -> Result<Value, CliError> {
+    fn apply(self, doc: &mut Doc, lookup: &mut view::word::Lookup) -> Result<Value, CliError> {
+        // Commands (including undo), edits and even a failed step can
+        // reorder or replace blocks. Never reuse ordinals across one.
+        if !matches!(self, Self::Get(_)) {
+            *lookup = view::word::Lookup::default();
+        }
         match self {
             Item::Command(id, params) => {
                 check_deferred_command(doc.kind(), &id, &params)?;
                 doc.execute(&id, params)
             }
-            Item::Get(p) => view::get(doc, &p),
+            Item::Get(p) => view::get_with(doc, &p, Some(lookup)),
             Item::Set(p, props) => edit::set(doc, &p, &props),
             Item::Add {
                 parent,

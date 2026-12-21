@@ -62,11 +62,33 @@ def workloads(binary, root):
     ]
 
 
-def measure(binaries, repeats):
+def read_workloads(binary, root):
+    # The sparse corners from workloads() delimit 30,000 rows of width 26.
+    blank = "\t" * 25
+    tsv = "## Sheet1\n9" + (blank + "\n") * 29999 + blank + "1234"
+    yield "xlsx_780000_tsv", "prices.xlsx", None, lambda data: data == tsv
+
+    lines = [f"Part {n} • 段落" for n in range(1, 12001)]
+    (root / "large.txt").write_text("\n".join(lines), encoding="utf-8")
+    run(binary, root, "export", "large.txt", "large.docx")
+    rows = [1 + (i * 997) % len(lines) for i in range(10000)]
+    queries = [{"get": f"/body/p[{n}]"} for n in rows]
+
+    def verify(results):
+        return [r["result"]["text"] for r in results] == [lines[n - 1] for n in rows]
+
+    yield "docx_10000_gets", "large.docx", queries, verify
+
+
+def measure(binaries, repeats, extended=False):
     with tempfile.TemporaryDirectory(prefix="weave-bench-") as directory:
         root = Path(directory)
-        for name, filename, commands, validate in workloads(binaries[0], root):
-            payload = json.dumps(commands).encode()
+        scenarios = workloads(binaries[0], root)
+        if extended:
+            scenarios.extend(read_workloads(binaries[0], root))
+        for name, filename, commands, validate in scenarios:
+            payload = json.dumps(commands).encode() if commands is not None else None
+            argv = ("batch", filename, "--dry-run") if payload else ("view", filename, "text")
             src = root / filename
             before = src.read_bytes()
             timings = [[] for _ in binaries]
@@ -76,10 +98,9 @@ def measure(binaries, repeats):
                 if trial % 2 == 0:
                     order.reverse()
                 for i in order:
-                    elapsed, data = run(
-                        binaries[i], root, "batch", filename, "--dry-run", stdin=payload
-                    )
-                    if not validate(data["results"]) or src.read_bytes() != before:
+                    elapsed, data = run(binaries[i], root, *argv, stdin=payload)
+                    actual = data["results"] if payload else data
+                    if not validate(actual) or src.read_bytes() != before:
                         raise RuntimeError(f"{name} verification failed with {binaries[i]}")
                     if trial:
                         timings[i].append(elapsed)
@@ -95,7 +116,8 @@ if __name__ == "__main__":
     parser.add_argument("binary", type=Path, help="first (baseline) executable")
     parser.add_argument("candidate", nargs="?", type=Path)
     parser.add_argument("--repeats", type=int, default=7)
+    parser.add_argument("--extended", action="store_true", help="also check rectangular TSV and 10,000 paragraph lookups")
     args = parser.parse_args()
     if args.repeats < 1:
         parser.error("--repeats must be positive")
-    measure([p.resolve(strict=True) for p in [args.binary, args.candidate] if p], args.repeats)
+    measure([p.resolve(strict=True) for p in [args.binary, args.candidate] if p], args.repeats, args.extended)

@@ -19,10 +19,57 @@ pub(crate) struct Target<'a> {
     ordinal: usize,
 }
 
+/// Shared only by consecutive get commands. Extend both lists in one
+/// forward pass up to the largest ordinal requested so far. Neither
+/// list grows according to an untrusted path index.
+#[derive(Default)]
+pub(crate) struct Lookup {
+    paragraphs: Vec<usize>,
+    tables: Vec<usize>,
+}
+
+impl Lookup {
+    fn locate(
+        &mut self,
+        blocks: &Blocks,
+        is_para: bool,
+        n: usize,
+        what: &str,
+    ) -> Result<usize, CliError> {
+        let (wanted, other) = if is_para {
+            (&mut self.paragraphs, &mut self.tables)
+        } else {
+            (&mut self.tables, &mut self.paragraphs)
+        };
+        let mut next = wanted.len() + other.len();
+        while wanted.len() < n {
+            let block = blocks
+                .get(next)
+                .ok_or_else(|| out_of_range(what, n, wanted.len()))?;
+            if block.as_para().is_some() == is_para {
+                wanted.push(next);
+            } else {
+                other.push(next);
+            }
+            next += 1;
+        }
+        Ok(wanted[n - 1])
+    }
+}
+
 pub(crate) fn resolve<'a>(
     doc: &'a Doc,
     path: &str,
     steps: &[Step],
+) -> Result<Target<'a>, CliError> {
+    resolve_with(doc, path, steps, None)
+}
+
+fn resolve_with<'a>(
+    doc: &'a Doc,
+    path: &str,
+    steps: &[Step],
+    lookup: Option<&mut Lookup>,
 ) -> Result<Target<'a>, CliError> {
     let [body, step] = steps else {
         return Err(bad_path(path, "name one block, e.g. /body/p[2]"));
@@ -55,6 +102,15 @@ pub(crate) fn resolve<'a>(
             ));
         }
     };
+    if let Some(lookup) = lookup {
+        let index = lookup.locate(blocks, is_para, n, what)?;
+        return Ok(Target {
+            index,
+            block: &blocks[index],
+            kind,
+            ordinal: n,
+        });
+    }
     let mut count = 0;
     for (index, block) in blocks.iter().enumerate() {
         if block.as_para().is_some() == is_para {
@@ -131,7 +187,12 @@ pub(crate) fn describe(index: usize, block: &Block) -> Value {
     }
 }
 
-pub(super) fn get(doc: &Doc, path: &str, steps: &[Step]) -> Result<Value, CliError> {
+pub(super) fn get(
+    doc: &Doc,
+    path: &str,
+    steps: &[Step],
+    lookup: Option<&mut Lookup>,
+) -> Result<Value, CliError> {
     if let [body] = steps
         && body.is_literal("body")
     {
@@ -145,7 +206,7 @@ pub(super) fn get(doc: &Doc, path: &str, steps: &[Step]) -> Result<Value, CliErr
         );
         return Ok(result);
     }
-    let target = resolve(doc, path, steps)?;
+    let target = resolve_with(doc, path, steps, lookup)?;
     let mut node = describe(target.index, target.block);
     node["path"] = Value::String(format!("/body/{}[{}]", target.kind, target.ordinal));
     Ok(node)

@@ -1750,3 +1750,146 @@ fn legacy_text_either_round_trips_or_keeps_the_original_bytes() {
     err(d, &command, "");
     assert_eq!(std::fs::read(&file).unwrap(), b"one\ncontains\x1bliteral");
 }
+
+#[test]
+fn cells_view_lists_extreme_coordinates_without_allocating_the_rectangle() {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = tmp.path();
+    ok(d, &["create", "huge.xlsx"]);
+    let batch = json!([
+        {"set":"/Sheet1/A1","props":{"value":9}},
+        {"set":"/Sheet1/C1","props":{"value":"=A1+2"}},
+        {"set":"/Sheet1/B3","props":{"value":true}},
+        {"set":"/Sheet1/XFD1048576","props":{"value":"最后"}}
+    ]);
+    let (status, reply) = cli(d, &["batch", "huge.xlsx"], &batch.to_string());
+    assert_eq!(status, 0, "{reply}");
+    let original = std::fs::read(d.join("huge.xlsx")).unwrap();
+    let reply = ok(d, &["view", "huge.xlsx", "cells"]);
+    assert_eq!(reply["count"], 4, "{reply}");
+    let sheet = &reply["sheets"][0];
+    assert_eq!(sheet["range"], "A1:XFD1048576");
+    let cells = sheet["cells"].as_array().unwrap();
+    assert_eq!(
+        cells
+            .iter()
+            .map(|c| c["cell"].as_str().unwrap())
+            .collect::<Vec<_>>(),
+        ["A1", "C1", "B3", "XFD1048576"]
+    );
+    for cell in cells {
+        let path = cell["path"].as_str().unwrap();
+        let expected = ok(d, &["get", "huge.xlsx", path]);
+        for key in ["cell", "text", "value", "formula"] {
+            assert_eq!(cell[key], expected[key], "{path} {key}");
+        }
+    }
+    assert_eq!(cells[1]["formula"], "=A1+2");
+    assert_eq!(cells[1]["value"], 11.0);
+    assert_eq!(cells[2]["value"], true);
+    assert_eq!(cells[3]["value"], "最后");
+    let part = ok(d, &["view", "huge.xlsx", "cells", "/sheet[1]/C4:B1"]);
+    assert_eq!(part["count"], 2);
+    assert_eq!(part["sheets"][0]["cells"], json!(&cells[1..3]));
+    assert_eq!(
+        ok(d, &["view", "huge.xlsx", "cells", "/Sheet1/D4:D9"])["count"],
+        0
+    );
+    let error = err(d, &["view", "huge.xlsx", "text"], "").1;
+    assert!(error["suggestion"].as_str().unwrap().contains("cells"));
+    assert_eq!(
+        err(d, &["view", "huge.xlsx", "cells", "/Sheet1/typo"], "").1["code"],
+        "invalid_path"
+    );
+    assert_eq!(original, std::fs::read(d.join("huge.xlsx")).unwrap());
+}
+
+#[test]
+fn sparse_text_matches_formatted_engine_rows_including_blanks_and_dynamic_arrays() {
+    let mut doc = Doc::blank(Kind::Sheet, None).unwrap();
+    for (cell, input) in [
+        ("C3", "中文"),
+        ("F4", "12.5%"),
+        ("D5", "=SEQUENCE(3,2)"),
+        ("E11", "=1/0"),
+        ("H13", "TRUE"),
+    ] {
+        doc.execute("cell.set", json!({"cell":cell,"input":input}))
+            .unwrap();
+    }
+    doc.execute("home.bold", json!({"range":"B2:E6"})).unwrap();
+    doc.execute("home.insertSheet", json!({"name":"Blank tab"}))
+        .unwrap();
+    let wb = view::sheet::workbook(&doc).unwrap();
+    let names = wb.sheets.iter().map(|s| s.name.clone()).collect::<Vec<_>>();
+    let mut rows = Vec::new();
+    for name in names {
+        rows.push(format!("## {name}"));
+        let read = doc
+            .execute("sheet.read", json!({"sheet":name,"formatted":true}))
+            .unwrap();
+        for row in read["values"].as_array().unwrap() {
+            rows.push(
+                row.as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|v| v.as_str().unwrap())
+                    .collect::<Vec<_>>()
+                    .join("\t"),
+            );
+        }
+    }
+    assert_eq!(view::text(&mut doc).unwrap(), rows.join("\n"));
+    let snapshot = view::sheet::cells(&doc, Some("/Sheet1/D5:E7")).unwrap();
+    assert_eq!(snapshot["count"], 6, "{snapshot}");
+    let data = &snapshot["sheets"][0]["cells"];
+    assert_eq!(data[0]["formula"], "=SEQUENCE(3,2)");
+    assert_eq!(data[5]["value"], 6.0);
+    let all = view::sheet::cells(&doc, None).unwrap();
+    assert_eq!(all["count"], 10, "{all}");
+    assert_eq!(all["sheets"].as_array().unwrap().len(), 2);
+    let word = Doc::blank(Kind::Word, None).unwrap();
+    assert_eq!(view::sheet::cells(&word, None).unwrap_err().code, "usage");
+}
+
+#[test]
+fn batch_paragraph_and_table_ordinals_follow_every_edit_and_undo() {
+    let mut doc = Doc::blank(Kind::Word, None).unwrap();
+    let mut lookup = view::word::Lookup::default();
+    for (id, args) in [
+        ("text.insert", json!({"text":"a"})),
+        ("text.newParagraph", json!({})),
+        ("text.insert", json!({"text":"b"})),
+        ("text.newParagraph", json!({})),
+        ("text.insert", json!({"text":"c"})),
+        ("insert.table", json!({"rows":2,"cols":3})),
+    ] {
+        doc.execute(id, args).unwrap();
+    }
+    for op in [
+        None,
+        Some(Item::Remove("/body/p[1]".into())),
+        Some(Item::Command("edit.undo".into(), json!({}))),
+        Some(Item::Command("edit.redo".into(), json!({}))),
+        Some(Item::Remove("/body/table[1]".into())),
+    ] {
+        if let Some(item) = op {
+            item.apply(&mut doc, &mut lookup).unwrap();
+        }
+        for path in [
+            "/body/table[1]",
+            "/body/p[3]",
+            "/body/block[1]",
+            "/body/p[1]",
+            "/body/paragraph[2]",
+            "/body/tbl[1]",
+            "/body/p[9999999]",
+            "/body",
+            "/body/p[1]",
+        ] {
+            let want = view::get(&mut doc, path);
+            let got = Item::Get(path.to_owned()).apply(&mut doc, &mut lookup);
+            assert_eq!(got, want, "{path}");
+        }
+    }
+}
