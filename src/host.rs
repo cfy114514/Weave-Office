@@ -322,8 +322,7 @@ impl Host {
             None if looks_like_text_file(&path) => DocumentKind::PlainText,
             None => return Err("不支持此文件类型".into()),
         };
-        let disk = DiskVersion::read(&path).map_err(|e| format!("{}: {e}", path.display()))?;
-        let mut editor = Editor::create(kind, Some(&path), &self.clipboard)?;
+        let (mut editor, disk) = Editor::open_versioned(kind, &path, &self.clipboard)?;
         let file_services = self.install_services(&mut editor);
         let title = path
             .file_name()

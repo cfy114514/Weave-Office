@@ -1,10 +1,10 @@
 //! Text editor file loading, recovery and atomic publication.
 use std::path::Path;
 
-pub(crate) use weave_text_format::decode_source;
 pub use weave_text_format::{
     Format, LineEnding, MAX_BYTES, TextEncoding, decode, encode, looks_like_text,
 };
+pub(crate) use weave_text_format::{MixedLines, decode_source, encode_with_lines};
 
 /// Enforce the size limit before allocating and while reading. Skip special
 /// files such as pipes rather than waiting for a writer on the UI thread.
@@ -25,15 +25,27 @@ pub(crate) fn read_bounded(path: &Path, limit: usize) -> std::io::Result<Vec<u8>
     if bytes.len() > limit {
         return Err(too_large());
     }
+    let after = path.metadata()?;
+    if metadata.len() != bytes.len() as u64
+        || after.len() != metadata.len()
+        || metadata.modified().ok() != after.modified().ok()
+        || !after.is_file()
+    {
+        return Err(Error::other("读取期间文件已更改，请重新打开"));
+    }
     Ok(bytes)
 }
 
 /// A recovery file is reopened without an encoding hint. Make it self-describing
 /// if the original encoding is ambiguous, or if an edit cannot round-trip.
-pub(super) fn encode_draft(text: String, mut format: Format) -> Result<Vec<u8>, String> {
+pub(super) fn encode_draft(
+    text: String,
+    mut format: Format,
+    mixed: Option<&MixedLines>,
+) -> Result<Vec<u8>, String> {
     match format.encoding {
         TextEncoding::Legacy(_) => {
-            if let Ok(bytes) = encode(&text, format)
+            if let Ok(bytes) = encode_with_lines(&text, format, mixed)
                 && decode(&bytes).is_ok_and(|(decoded, _)| decoded == text)
             {
                 return Ok(bytes);
@@ -43,13 +55,13 @@ pub(super) fn encode_draft(text: String, mut format: Format) -> Result<Vec<u8>, 
         }
         TextEncoding::Utf8 => {
             format.bom |= text.starts_with('\u{feff}') || !looks_like_text(text.as_bytes());
-            if !format.bom && format.line_ending == LineEnding::Lf {
+            if !format.bom && format.line_ending == LineEnding::Lf && mixed.is_none() {
                 return Ok(text.into_bytes());
             }
         }
         TextEncoding::Utf16Le | TextEncoding::Utf16Be => format.bom = true,
     }
-    encode(&text, format)
+    encode_with_lines(&text, format, mixed)
 }
 
 /// Write `bytes` to `path` through a temporary file in the same folder, so a failed save
@@ -109,7 +121,7 @@ mod tests {
     #[test]
     fn recovery_marks_leading_bom_and_binary_looking_text_as_utf8() {
         for text in ["\u{feff}heading", "a\0b", "\x07"] {
-            let bytes = encode_draft(text.to_owned(), Format::default()).unwrap();
+            let bytes = encode_draft(text.to_owned(), Format::default(), None).unwrap();
             let (decoded, format) = decode(&bytes).unwrap();
             assert_eq!(decoded, text);
             assert!(format.bom);

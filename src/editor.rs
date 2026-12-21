@@ -2,7 +2,7 @@ use crate::language::{self, UiLanguage};
 use eframe::egui;
 use serde_json::{Value, json};
 use std::{cell::Cell, path::Path, rc::Rc};
-use weave_workspace::DocumentKind;
+use weave_workspace::{DiskVersion, DocumentKind};
 
 pub use crate::clipboard::Clipboard;
 
@@ -30,6 +30,49 @@ fn text_kind(kind: DocumentKind) -> weave_text_editor::Kind {
 }
 
 impl Editor {
+    /// The host supplies a canonical path. The text readers enforce the
+    /// editor size limit before reading and expose the exact bytes they used.
+    pub(crate) fn open_versioned(
+        kind: DocumentKind,
+        path: &Path,
+        clipboard: &Clipboard,
+    ) -> Result<(Self, DiskVersion), String> {
+        let (editor, bytes) = match kind {
+            DocumentKind::Markdown | DocumentKind::PlainText => {
+                let (app, bytes) =
+                    weave_text_editor::TextApp::open_with_bytes(text_kind(kind), path)?;
+                (Self::text_app(app), bytes)
+            }
+            DocumentKind::RichText => {
+                let (app, bytes) = weave_rich_editor::RichApp::open_with_bytes(path)?;
+                (Self::rich_app(app, clipboard), bytes)
+            }
+            _ => {
+                let disk =
+                    DiskVersion::read(path).map_err(|e| format!("{}: {e}", path.display()))?;
+                return Ok((Self::create(kind, Some(path), clipboard)?, disk));
+            }
+        };
+        Ok((editor, DiskVersion::from_bytes(path, &bytes)))
+    }
+
+    fn text_app(mut app: weave_text_editor::TextApp) -> Self {
+        app.set_language_code(language::current().code());
+        Self::TextFile(Box::new(app))
+    }
+
+    fn rich_app(mut app: weave_rich_editor::RichApp, clipboard: &Clipboard) -> Self {
+        app.set_language_code(language::current().code());
+        let (read_html, read_text, write) =
+            (clipboard.clone(), clipboard.clone(), clipboard.clone());
+        app.set_clipboard(weave_rich_editor::ClipboardHooks {
+            read_html: Box::new(move || read_html.html()),
+            read_text: Box::new(move || read_text.text()),
+            write: Box::new(move |html, text| write.write_rich(html, text, "")),
+        });
+        Self::Rich(Box::new(app))
+    }
+
     pub fn generated_pdf(
         name: &str,
         bytes: Vec<u8>,
@@ -202,27 +245,18 @@ impl Editor {
                 Self::Pdf(Box::new(app))
             }
             DocumentKind::Markdown | DocumentKind::PlainText => {
-                let mut app = match path {
+                let app = match path {
                     Some(path) => weave_text_editor::TextApp::open(text_kind(kind), path)?,
                     None => weave_text_editor::TextApp::new(text_kind(kind)),
                 };
-                app.set_language_code(language::current().code());
-                Self::TextFile(Box::new(app))
+                Self::text_app(app)
             }
             DocumentKind::RichText => {
-                let mut app = match path {
+                let app = match path {
                     Some(path) => weave_rich_editor::RichApp::open(path)?,
                     None => weave_rich_editor::RichApp::new(),
                 };
-                app.set_language_code(language::current().code());
-                let (read_html, read_text, write) =
-                    (clipboard.clone(), clipboard.clone(), clipboard.clone());
-                app.set_clipboard(weave_rich_editor::ClipboardHooks {
-                    read_html: Box::new(move || read_html.html()),
-                    read_text: Box::new(move || read_text.text()),
-                    write: Box::new(move |html, text| write.write_rich(html, text, "")),
-                });
-                Self::Rich(Box::new(app))
+                Self::rich_app(app, clipboard)
             }
         })
     }

@@ -1287,13 +1287,22 @@ fn status_bar(app: &mut TextApp, ui: &mut Ui) {
             let format = app.format;
             let zh = app.zh;
             let mut chosen: Option<(&'static str, Value)> = None;
-            ui.menu_button(small(format.line_ending.label().into()), |ui| {
+            let label = if app.mixed_lines().is_some() {
+                crate::i18n::tr(zh, "混合")
+            } else {
+                format.line_ending.label()
+            };
+            ui.menu_button(small(label.into()), |ui| {
                 ui.label(crate::i18n::tr(zh, "换行符"));
-                if ui.button("LF").clicked() {
-                    chosen = Some(("file.lineEnding", json!({"value": "lf"})));
+                if app.saved.mixed.is_some()
+                    && ui.button(crate::i18n::tr(zh, "保留原有换行符")).clicked()
+                {
+                    chosen = Some(("file.lineEnding", json!({"value": "mixed"})));
                 }
-                if ui.button("CRLF").clicked() {
-                    chosen = Some(("file.lineEnding", json!({"value": "crlf"})));
+                for (label, value) in [("LF", "lf"), ("CRLF", "crlf"), ("CR", "cr")] {
+                    if ui.button(label).clicked() {
+                        chosen = Some(("file.lineEnding", json!({"value": value})));
+                    }
                 }
             });
             let encoding = format!(

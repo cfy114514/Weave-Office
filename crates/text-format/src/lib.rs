@@ -3,6 +3,9 @@
 //! The editor works on a `String` with `\n` line endings. Saving writes the text back in the
 //! detected format. Use decode_raw to inspect the original line endings.
 
+mod lines;
+pub use lines::{MixedLines, restore_line_endings};
+
 use encoding_rs::Encoding;
 
 /// Files larger than this are refused: the editor keeps the whole text in memory and lays it
@@ -13,6 +16,7 @@ pub const MAX_BYTES: usize = 64 * 1024 * 1024;
 pub enum LineEnding {
     Lf,
     CrLf,
+    Cr,
 }
 
 impl LineEnding {
@@ -20,6 +24,7 @@ impl LineEnding {
         match self {
             Self::Lf => "LF",
             Self::CrLf => "CRLF",
+            Self::Cr => "CR",
         }
     }
 }
@@ -109,9 +114,9 @@ pub fn decode(bytes: &[u8]) -> Result<(String, Format), String> {
     decode_source(bytes).map(|(text, format, _)| (text, format))
 }
 
-/// The third return value flags inputs that may not round-trip from the
-/// normalized text alone.
-pub fn decode_source(bytes: &[u8]) -> Result<(String, Format, bool), String> {
+/// Return a separator map for mixed sources. Use it with `encode_with_lines`
+/// when saving edits. Retain the original bytes for untouched legacy inputs.
+pub fn decode_source(bytes: &[u8]) -> Result<(String, Format, Option<MixedLines>), String> {
     if bytes.len() > MAX_BYTES {
         return Err(format!(
             "文件太大({} MB),文本编辑器最多打开 {} MB",
@@ -120,19 +125,12 @@ pub fn decode_source(bytes: &[u8]) -> Result<(String, Format, bool), String> {
         ));
     }
     let (text, encoding, bom) = decode_raw(bytes)?;
-    let crlf = text.matches("\r\n").count();
-    let lf = text.matches('\n').count();
-    let line_ending = if lf == 0 {
-        Format::default().line_ending
-    } else if crlf * 2 > lf {
-        LineEnding::CrLf
-    } else {
-        LineEnding::Lf
-    };
-    let text = if crlf > 0 {
-        text.replace("\r\n", "\n")
-    } else {
-        text.into_owned()
+    let (line_ending, mixed) = lines::inspect(&text);
+    let text = match (line_ending, mixed.is_some()) {
+        (_, true) => text.replace("\r\n", "\n").replace('\r', "\n"),
+        (LineEnding::CrLf, false) => text.replace("\r\n", "\n"),
+        (LineEnding::Cr, false) => text.replace('\r', "\n"),
+        (LineEnding::Lf, false) => text.into_owned(),
     };
     Ok((
         text,
@@ -141,7 +139,7 @@ pub fn decode_source(bytes: &[u8]) -> Result<(String, Format, bool), String> {
             bom,
             line_ending,
         },
-        (crlf > 0 && crlf != lf) || matches!(encoding, TextEncoding::Legacy(_)),
+        mixed,
     ))
 }
 
@@ -182,13 +180,17 @@ fn sniff(bytes: &[u8]) -> Result<TextEncoding, String> {
 /// Encode editor text in `format`. Characters the encoding cannot represent are an error, so
 /// saving never silently replaces them.
 pub fn encode(text: &str, format: Format) -> Result<Vec<u8>, String> {
-    let owned;
-    let text = if format.line_ending == LineEnding::CrLf {
-        owned = text.replace('\n', "\r\n");
-        owned.as_str()
-    } else {
-        text
-    };
+    encode_with_lines(text, format, None)
+}
+
+/// Encode with an optional map of separators from the source file.
+pub fn encode_with_lines(
+    text: &str,
+    format: Format,
+    mixed: Option<&MixedLines>,
+) -> Result<Vec<u8>, String> {
+    let rendered = lines::render(text, format.line_ending, mixed);
+    let text = rendered.as_ref();
     let mut out = Vec::with_capacity(text.len() + 3);
     match format.encoding {
         TextEncoding::Utf8 => {

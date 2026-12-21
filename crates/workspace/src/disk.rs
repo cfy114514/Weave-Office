@@ -38,8 +38,11 @@ impl DiskVersion {
                 Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
                 Err(e) => return Err(e),
             };
-            hasher.update(&buf[..n]);
             size += n as u64;
+            if size > before.len() {
+                return Err(io::Error::other("file grew while reading"));
+            }
+            hasher.update(&buf[..n]);
         }
         let after = path.metadata()?;
         if size != before.len()

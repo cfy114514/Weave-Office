@@ -54,42 +54,10 @@ pub(super) fn restore(bytes: &[u8], edited: &str) -> Result<Vec<u8>, CliError> {
     {
         return Err(lossy());
     }
-    let text = line_endings(&raw, edited);
+    let text = weave_text_format::restore_line_endings(&raw, edited);
     let encoded = encode(&text, format).map_err(|_| lossy())?;
     if decode_text(&encoded) != text {
         return Err(lossy());
     }
     Ok(encoded)
-}
-
-fn line_endings<'a>(raw: &str, edited: &'a str) -> Cow<'a, str> {
-    if !raw.contains('\r') {
-        return Cow::Borrowed(edited);
-    }
-    let mut endings = Vec::new();
-    let mut chars = raw.bytes().peekable();
-    while let Some(b) = chars.next() {
-        match b {
-            b'\r' if chars.next_if_eq(&b'\n').is_some() => endings.push(0u8),
-            b'\r' => endings.push(1),
-            b'\n' => endings.push(2),
-            _ => {}
-        }
-    }
-    let separators = ["\r\n", "\r", "\n"];
-    let mut out = String::with_capacity(edited.len() + endings.len());
-    let mut lines = edited.split('\n');
-    out.push_str(lines.next().unwrap_or_default());
-    for (index, line) in lines.enumerate() {
-        // Preserve mixed endings by line number. Extra lines use the last
-        // separator in the source, including when appending to a CR-only file.
-        let sep = endings
-            .get(index)
-            .or_else(|| endings.last())
-            .copied()
-            .unwrap_or(2);
-        out.push_str(separators[sep as usize]);
-        out.push_str(line);
-    }
-    Cow::Owned(out)
 }

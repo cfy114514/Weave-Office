@@ -119,6 +119,41 @@ fn all_editors_reject_a_late_overwrite_keep_their_save_point_and_accept_a_retry(
 }
 
 #[test]
+fn text_versions_describe_the_source_bytes_before_decoding() {
+    let dir = tempfile::tempdir().unwrap();
+    let bytes = b"\xef\xbb\xbfline one\r\nline two\n";
+    let mut host = Host::default();
+    for name in ["text.md", "script.py", "site.html"] {
+        let file = dir.path().join(name);
+        fs::write(&file, bytes).unwrap();
+        let id = host.open(&file).unwrap();
+        assert!(!host.dirty(id));
+        assert_eq!(
+            host.documents[&id].disk,
+            Some(DiskVersion::read(&file).unwrap())
+        );
+        host.save_as(id, &file).unwrap();
+        assert_eq!(fs::read(&file).unwrap(), bytes);
+    }
+}
+
+#[test]
+fn the_text_size_limit_applies_before_the_version_read() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut host = Host::default();
+    for name in ["article.md", "script.js", "report.html"] {
+        let path = dir.path().join(name);
+        fs::File::create(&path)
+            .unwrap()
+            .set_len(weave_text_editor::file::MAX_BYTES as u64 + 1)
+            .unwrap();
+        let err = host.open(&path).unwrap_err();
+        assert!(err.contains("64 MB"), "{err}");
+        assert!(host.documents.is_empty());
+    }
+}
+
+#[test]
 fn a_version_written_immediately_after_saving_cannot_become_the_tabs_baseline() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("new.txt");

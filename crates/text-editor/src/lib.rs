@@ -70,9 +70,12 @@ struct Find {
 struct Saved {
     text: String,
     format: Format,
-    /// A normalized String cannot reproduce mixed LF and CRLF or every legacy
-    /// byte sequence. Keep the original only for such inputs.
+    /// Legacy encoding can map several byte sequences to one character.
     verbatim: Option<Vec<u8>>,
+    mixed: Option<file::MixedLines>,
+    /// A deliberate conversion also matters when the selected separator
+    /// matches the majority of a mixed file.
+    normalize_lines: bool,
     text_changed: bool,
     restored: bool,
 }
@@ -167,7 +170,7 @@ impl TextApp {
 
     /// A document read from `bytes`; `name` (a file name) picks the language.
     pub fn from_bytes(kind: Kind, name: &str, bytes: &[u8]) -> Result<Self, String> {
-        let (text, format, verbatim) = file::decode_source(bytes)?;
+        let (text, format, mixed) = file::decode_source(bytes)?;
         let mut app = Self::new(kind);
         if kind == Kind::PlainText {
             app.language = Language::for_path(name);
@@ -178,7 +181,9 @@ impl TextApp {
         app.saved = Saved {
             text: text.clone(),
             format,
-            verbatim: verbatim.then(|| bytes.to_vec()),
+            verbatim: matches!(format.encoding, file::TextEncoding::Legacy(_))
+                .then(|| bytes.to_vec()),
+            mixed,
             ..Default::default()
         };
         app.text = text;
@@ -190,6 +195,12 @@ impl TextApp {
     }
 
     pub fn open(kind: Kind, path: &Path) -> Result<Self, String> {
+        Self::open_with_bytes(kind, path).map(|(editor, _)| editor)
+    }
+
+    /// Return the exact input alongside the editor so a host can record the
+    /// disk version without a second, potentially inconsistent read.
+    pub fn open_with_bytes(kind: Kind, path: &Path) -> Result<(Self, Vec<u8>), String> {
         let bytes = file::read_bounded(path, file::MAX_BYTES)
             .map_err(|error| format!("无法打开 {}:{error}", path.display()))?;
         let name = path
@@ -198,7 +209,7 @@ impl TextApp {
             .unwrap_or_default();
         let mut app = Self::from_bytes(kind, &name, &bytes)?;
         app.path = Some(path.to_path_buf());
-        Ok(app)
+        Ok((app, bytes))
     }
 
     pub fn text(&self) -> &str {
@@ -273,11 +284,22 @@ impl TextApp {
         if let Some(bytes) = self.original_bytes() {
             return Ok(bytes.to_vec());
         }
-        file::encode(&self.text, self.format)
+        file::encode_with_lines(&self.text, self.format, self.mixed_lines())
+    }
+
+    fn mixed_lines(&self) -> Option<&file::MixedLines> {
+        self.saved
+            .mixed
+            .as_ref()
+            .filter(|_| !self.saved.normalize_lines)
+    }
+
+    fn contents_changed(&self) -> bool {
+        self.saved.text_changed || self.format != self.saved.format || self.saved.normalize_lines
     }
 
     fn original_bytes(&self) -> Option<&[u8]> {
-        if self.saved.text_changed || self.format != self.saved.format {
+        if self.contents_changed() {
             return None;
         }
         self.saved.verbatim.as_deref()
@@ -293,7 +315,8 @@ impl TextApp {
         }
         let text = self.text.clone();
         let format = self.format;
-        Box::new(move || file::encode_draft(text, format))
+        let mixed = self.mixed_lines().cloned();
+        Box::new(move || file::encode_draft(text, format, mixed.as_ref()))
     }
 
     pub fn save(&mut self, path: &Path) -> Result<(), String> {
@@ -309,7 +332,16 @@ impl TextApp {
     ) -> Result<(), String> {
         let bytes = self.bytes()?;
         write(path, &bytes)?;
-        if self.saved.text_changed || self.format != self.saved.format {
+        if self.contents_changed() {
+            if self.saved.normalize_lines {
+                self.saved.mixed = None;
+                self.saved.normalize_lines = false;
+            } else if let Some(mixed) = self.saved.mixed.as_mut()
+                && let Some(style) = mixed.saved(&self.text, self.format.line_ending)
+            {
+                self.format.line_ending = style;
+                self.saved.mixed = None;
+            }
             self.saved.text.clone_from(&self.text);
             self.saved.format = self.format;
             self.saved.verbatim = None;
@@ -322,7 +354,7 @@ impl TextApp {
     }
 
     pub fn dirty(&self) -> bool {
-        self.saved.restored || self.saved.text_changed || self.format != self.saved.format
+        self.saved.restored || self.contents_changed()
     }
 
     /// A revision of the text, for the HTML design view's parse and layout caches.
@@ -764,10 +796,15 @@ impl TextApp {
             "view.zoomOut" => self.font_size = (self.font_size - 1.0).max(9.0),
             "view.zoomReset" => self.font_size = if markdown { 15.0 } else { 13.0 },
             "file.lineEnding" => {
-                self.format.line_ending = match params.get("value").and_then(Value::as_str) {
+                let value = params.get("value").and_then(Value::as_str);
+                self.format.line_ending = match value {
+                    Some("mixed") if self.saved.mixed.is_some() => self.saved.format.line_ending,
+                    Some("cr") => file::LineEnding::Cr,
                     Some("crlf") => file::LineEnding::CrLf,
-                    _ => file::LineEnding::Lf,
+                    Some("lf") => file::LineEnding::Lf,
+                    _ => return Err(self.tr("不支持此换行符").into()),
                 };
+                self.saved.normalize_lines = self.saved.mixed.is_some() && value != Some("mixed");
             }
             "file.encoding" => {
                 let previous = self.format;
@@ -1078,6 +1115,88 @@ mod tests {
             assert_eq!(saved, file::encode(app.text(), app.format()).unwrap());
             assert_eq!(saved, app.bytes().unwrap());
         }
+    }
+
+    #[test]
+    fn mixed_edits_and_recovery_keep_separators_until_explicit_conversion() {
+        let original = "甲\r\nb\nc\rd\n";
+        for encoding in [
+            file::TextEncoding::Utf8,
+            file::TextEncoding::Utf16Le,
+            file::TextEncoding::Utf16Be,
+        ] {
+            let encode = |text| {
+                file::encode(
+                    text,
+                    Format {
+                        encoding,
+                        bom: true,
+                        line_ending: file::LineEnding::Lf,
+                    },
+                )
+                .unwrap()
+            };
+            let mut app =
+                TextApp::from_bytes(Kind::Markdown, "notes.md", &encode(original)).unwrap();
+            assert_eq!(app.text(), "甲\nb\nc\nd\n");
+            assert!(app.mixed_lines().is_some());
+            app.apply(Edit {
+                range: 0..3,
+                text: "乙".into(),
+                selection: Selection::caret(3),
+            });
+            let expected = encode("乙\r\nb\nc\rd\n");
+            assert_eq!(app.bytes().unwrap(), expected);
+            let draft = app.recovery_snapshot();
+            let dir = tempfile::tempdir().unwrap();
+            let file = dir.path().join("notes.md");
+            app.save(&file).unwrap();
+            assert_eq!(std::fs::read(&file).unwrap(), expected);
+            assert_eq!(app.bytes().unwrap(), expected);
+            assert!(!app.dirty());
+            app.command("file.lineEnding", json!({"value":"lf"}))
+                .unwrap();
+            assert!(app.dirty());
+            assert_eq!(app.bytes().unwrap(), encode("乙\nb\nc\nd\n"));
+            assert!(app.save_with(&file, |_, _| Err("busy".into())).is_err());
+            assert!(app.dirty());
+            app.command("file.lineEnding", json!({"value":"mixed"}))
+                .unwrap();
+            assert!(!app.dirty());
+            assert_eq!(app.bytes().unwrap(), expected);
+            app.command("file.lineEnding", json!({"value":"cr"}))
+                .unwrap();
+            app.save(&file).unwrap();
+            assert!(!app.dirty());
+            assert!(app.mixed_lines().is_none());
+            assert_eq!(std::fs::read(&file).unwrap(), encode("乙\rb\rc\rd\r"));
+            assert_eq!(draft().unwrap(), expected);
+            assert_eq!(
+                TextApp::open(Kind::Markdown, &file).unwrap().text(),
+                app.text()
+            );
+        }
+    }
+
+    #[test]
+    fn shortened_mixed_file_uses_the_last_surviving_separator_on_append() {
+        let mut app = TextApp::from_bytes(Kind::PlainText, "a.txt", b"a\rb\nc\r\n").unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("a.txt");
+        app.apply(Edit {
+            range: 2..6,
+            text: String::new(),
+            selection: Selection::caret(2),
+        });
+        app.save(&file).unwrap();
+        assert_eq!(app.bytes().unwrap(), b"a\r");
+        assert!(app.mixed_lines().is_none());
+        app.apply(Edit {
+            range: 2..2,
+            text: "extra\n".into(),
+            selection: Selection::caret(8),
+        });
+        assert_eq!(app.bytes().unwrap(), b"a\rextra\r");
     }
 
     #[test]

@@ -110,7 +110,13 @@ impl RichApp {
     }
 
     pub fn open(path: &Path) -> Result<Self, String> {
-        Ok(Self::with_source(TextApp::open(TextKind::PlainText, path)?))
+        Self::open_with_bytes(path).map(|(editor, _)| editor)
+    }
+
+    /// Return the source bytes before decoding or normalizing line endings.
+    pub fn open_with_bytes(path: &Path) -> Result<(Self, Vec<u8>), String> {
+        let (source, bytes) = TextApp::open_with_bytes(TextKind::PlainText, path)?;
+        Ok((Self::with_source(source), bytes))
     }
 
     fn update_base(&mut self) {
