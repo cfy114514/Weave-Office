@@ -3,9 +3,6 @@
 
 use crate::SheetApp;
 
-#[derive(Default)]
-pub(crate) struct Runtime;
-
 pub(crate) fn start(_app: &mut SheetApp, _manual: bool) {}
 
 pub(crate) fn tick(_app: &mut SheetApp, _ctx: &egui::Context) {}

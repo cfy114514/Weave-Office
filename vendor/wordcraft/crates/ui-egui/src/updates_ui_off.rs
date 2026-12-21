@@ -3,9 +3,6 @@
 
 use crate::WordApp;
 
-#[derive(Default)]
-pub(crate) struct Runtime;
-
 impl WordApp {
     /// Kept for API parity with the `updater` build; there is nothing to check.
     pub fn set_startup_update_check(&mut self, _on: bool) {}

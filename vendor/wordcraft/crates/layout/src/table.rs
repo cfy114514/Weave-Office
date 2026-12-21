@@ -934,6 +934,36 @@ fn finish_table_rows(ctx: &mut Ctx, input: TableRows<'_>) -> TableLayout {
     TableLayout { x, width: total, rows: out }
 }
 
+fn cell_line_splits(items: &[Placed], end: Option<f32>, limit: f32) -> Option<Vec<usize>> {
+    // Where the cell's text ends: the paragraph ending lowest is the cell's last.
+    let lowest = items.iter().filter_map(|it| text_lines(it).and_then(|(p, l0, l1, y)| crate::item_bottom(y, p, l0, l1))).fold(f32::MIN, f32::max);
+    let splits: Vec<_> = items
+        .iter()
+        .map(|it| {
+            let Some((para, l0, l1, y)) = text_lines(it) else { return 0 };
+            // The cell's last paragraph ends with the cell's content (its space after).
+            let last = l1 == para.lines.len() && crate::item_bottom(y, para, l0, l1).is_some_and(|b| b >= lowest - 0.01);
+            line_split(para, (l0, l1), y, limit, end.filter(|_| last))
+        })
+        .collect();
+    // A cell that widow/orphan control leaves with nothing on this page, though its first line
+    // would fit there, takes the whole row on with it: Word doesn't leave the other cells behind
+    // beside an empty one (observed with synthetic documents). Trailing space alone can move
+    // the last paragraph without deferring the whole row.
+    let fits = |bottom: f32| bottom <= limit + 0.01;
+    let first = items.iter().zip(&splits).find_map(|(it, &split)| text_lines(it).map(|t| (t, split)));
+    if let Some(((para, l0, l1, y), split)) = first
+        && split == l0
+        && para.rp.widow_control
+        && l1.saturating_sub(l0) > 1
+        && crate::item_bottom(y, para, l0, l1).is_some_and(|bottom| !fits(bottom))
+        && para.lines.get(l0).is_some_and(|l| fits(y + l.top - para.lines.get(l0).map_or(0.0, |f| f.top) + l.height))
+    {
+        return None;
+    }
+    Some(splits)
+}
+
 /// Split a row at `cut` (points below the row's top) so the part above fits on this page.
 /// Paragraph lines break between lines; fills, vertical rules and cell areas are cut; the
 /// rest moves up to the top of the continuation. `None` when no line fits above the cut.
@@ -957,40 +987,8 @@ pub fn split_row(row: &RowLayout, cut: f32) -> Option<(RowLayout, RowLayout)> {
     let own_depth = row.items.iter().filter_map(|it| if let Placed::Cell { table, .. } = it { Some(table.0.len()) } else { None }).min();
     // The first line of each paragraph that moves on (`l1` when all of them stay), by cell and
     // item.
-    let splits: Vec<Vec<usize>> = cells
-        .iter()
-        .zip(&row.cells)
-        .map(|(items, c)| {
-            // Where the cell's text ends: the paragraph ending lowest is the cell's last.
-            let lowest =
-                items.iter().filter_map(|it| text_lines(it).and_then(|(p, l0, l1, y)| crate::item_bottom(y, p, l0, l1))).fold(f32::MIN, f32::max);
-            items
-                .iter()
-                .map(|it| {
-                    let Some((para, l0, l1, y)) = text_lines(it) else { return 0 };
-                    // The cell's last paragraph ends with the cell's content (its space after).
-                    let last = l1 == para.lines.len() && crate::item_bottom(y, para, l0, l1).is_some_and(|b| b >= lowest - 0.01);
-                    line_split(para, (l0, l1), y, limit, c.end.filter(|_| last))
-                })
-                .collect()
-        })
-        .collect();
-    // A cell that widow/orphan control leaves with nothing on this page, though its first line
-    // would fit there, takes the whole row on with it: Word doesn't leave the other cells behind
-    // beside an empty one (observed with synthetic documents). Trailing space alone can move
-    // the last paragraph without deferring the whole row.
-    for (items, splits) in cells.iter().zip(&splits) {
-        let first = items.iter().zip(splits).find_map(|(it, &split)| text_lines(it).map(|t| (t, split)));
-        if let Some(((para, l0, l1, y), split)) = first
-            && split == l0
-            && para.rp.widow_control
-            && l1.saturating_sub(l0) > 1
-            && crate::item_bottom(y, para, l0, l1).is_some_and(|bottom| !fits(bottom))
-            && para.lines.get(l0).is_some_and(|l| fits(y + l.top - para.lines.get(l0).map_or(0.0, |f| f.top) + l.height))
-        {
-            return None;
-        }
-    }
+    let splits: Vec<Vec<usize>> =
+        cells.iter().zip(&row.cells).map(|(items, cell)| cell_line_splits(items, cell.end, limit)).collect::<Option<_>>()?;
     // The top of the first thing that moves on in each cell.
     let mut kept_any = false;
     let mut moved = vec![f32::MAX; cells.len()];

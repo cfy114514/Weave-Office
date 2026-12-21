@@ -301,7 +301,7 @@ pub struct SlideApp {
     pub backstage: Option<backstage::Backstage>,
     pending_urls: Vec<String>,
     print_previews: app::files::PrintPreviews,
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(all(not(target_arch = "wasm32"), feature = "updater"))]
     updates_rt: updates_ui::Runtime,
     /// Text for the system clipboard from a Copy or Cut command, handed over on the next frame.
     pending_copy: Option<String>,

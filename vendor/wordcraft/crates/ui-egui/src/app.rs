@@ -107,6 +107,7 @@ impl WordApp {
             print_feedback_seen: None,
             integrated_titlebar: false,
             mac_titlebar: chrome::MacTitleBar::default(),
+            #[cfg(any(target_arch = "wasm32", feature = "updater"))]
             updates_rt: updates_ui::Runtime::default(),
             control_rx: None,
             shots: crate::control::Shots::default(),

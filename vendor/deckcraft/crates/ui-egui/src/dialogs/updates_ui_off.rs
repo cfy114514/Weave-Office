@@ -3,9 +3,6 @@
 
 use crate::SlideApp;
 
-#[derive(Default)]
-pub(crate) struct Runtime;
-
 pub(crate) fn enable(_app: &mut SlideApp) {}
 
 pub(crate) fn request_check(_app: &mut SlideApp) {}

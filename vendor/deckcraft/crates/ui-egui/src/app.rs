@@ -89,7 +89,7 @@ impl SlideApp {
             backstage: None,
             pending_urls: vec![],
             print_previews: files::PrintPreviews::default(),
-            #[cfg(not(target_arch = "wasm32"))]
+            #[cfg(all(not(target_arch = "wasm32"), feature = "updater"))]
             updates_rt: updates_ui::Runtime::default(),
             pending_copy: None,
             capture: capture::Capture::default(),
