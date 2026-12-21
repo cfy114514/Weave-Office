@@ -9,24 +9,24 @@
   "summary": {
     "copy_ms": {
       "median_ms": [
-        51.48344841666667,
-        0.00943525
+        38.424805166666665,
+        0.012033416666666666
       ],
-      "speedup": 5456.500719818412
+      "speedup": 3193.174991862937
     }
   },
   "samples": [
     [
       {
         "copies": 6,
-        "copy_ms": 96.88917666666664,
+        "copy_ms": 39.3388345,
         "html_bytes": 62,
         "paragraphs": 12000,
         "text_bytes": 20
       },
       {
         "copies": 6,
-        "copy_ms": 0.05352666666666667,
+        "copy_ms": 0.03640833333333333,
         "html_bytes": 62,
         "paragraphs": 12000,
         "text_bytes": 20
@@ -35,14 +35,14 @@
     [
       {
         "copies": 6,
-        "copy_ms": 60.65422183333334,
+        "copy_ms": 40.725908499999996,
         "html_bytes": 62,
         "paragraphs": 12000,
         "text_bytes": 20
       },
       {
         "copies": 6,
-        "copy_ms": 0.008678,
+        "copy_ms": 0.007774500000000001,
         "html_bytes": 62,
         "paragraphs": 12000,
         "text_bytes": 20
@@ -51,14 +51,14 @@
     [
       {
         "copies": 6,
-        "copy_ms": 43.616437,
+        "copy_ms": 37.510775833333334,
         "html_bytes": 62,
         "paragraphs": 12000,
         "text_bytes": 20
       },
       {
         "copies": 6,
-        "copy_ms": 0.008828166666666666,
+        "copy_ms": 0.008916833333333332,
         "html_bytes": 62,
         "paragraphs": 12000,
         "text_bytes": 20
@@ -67,14 +67,14 @@
     [
       {
         "copies": 6,
-        "copy_ms": 59.35045983333334,
+        "copy_ms": 36.840804,
         "html_bytes": 62,
         "paragraphs": 12000,
         "text_bytes": 20
       },
       {
         "copies": 6,
-        "copy_ms": 0.0094495,
+        "copy_ms": 0.03217216666666666,
         "html_bytes": 62,
         "paragraphs": 12000,
         "text_bytes": 20
@@ -83,14 +83,14 @@
     [
       {
         "copies": 6,
-        "copy_ms": 165.35057283333336,
+        "copy_ms": 32.52025533333333,
         "html_bytes": 62,
         "paragraphs": 12000,
         "text_bytes": 20
       },
       {
         "copies": 6,
-        "copy_ms": 0.008821166666666666,
+        "copy_ms": 0.007751,
         "html_bytes": 62,
         "paragraphs": 12000,
         "text_bytes": 20
@@ -99,14 +99,14 @@
     [
       {
         "copies": 6,
-        "copy_ms": 40.83736016666668,
+        "copy_ms": 128.19108583333335,
         "html_bytes": 62,
         "paragraphs": 12000,
         "text_bytes": 20
       },
       {
         "copies": 6,
-        "copy_ms": 0.009927,
+        "copy_ms": 0.009743333333333335,
         "html_bytes": 62,
         "paragraphs": 12000,
         "text_bytes": 20
@@ -115,14 +115,14 @@
     [
       {
         "copies": 6,
-        "copy_ms": 39.12474233333334,
+        "copy_ms": 37.4288215,
         "html_bytes": 62,
         "paragraphs": 12000,
         "text_bytes": 20
       },
       {
         "copies": 6,
-        "copy_ms": 0.010506166666666665,
+        "copy_ms": 0.02275266666666667,
         "html_bytes": 62,
         "paragraphs": 12000,
         "text_bytes": 20
@@ -131,14 +131,14 @@
     [
       {
         "copies": 6,
-        "copy_ms": 36.1672285,
+        "copy_ms": 42.40281483333333,
         "html_bytes": 62,
         "paragraphs": 12000,
         "text_bytes": 20
       },
       {
         "copies": 6,
-        "copy_ms": 0.009420999999999999,
+        "copy_ms": 0.014323499999999998,
         "html_bytes": 62,
         "paragraphs": 12000,
         "text_bytes": 20

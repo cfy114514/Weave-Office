@@ -9,145 +9,145 @@
   "summary": {
     "clear_ms": {
       "median_ms": [
-        3637.359827,
-        18.9579235
+        3475.4427985,
+        17.2706955
       ],
-      "speedup": 191.864885782454
+      "speedup": 201.23351711574097
     },
     "set_ms": {
       "median_ms": [
-        407.7642435,
-        31.971955
+        411.3472125,
+        32.0022855
       ],
-      "speedup": 12.75381012828274
+      "speedup": 12.853682356530443
     }
   },
   "samples": [
     [
       {
-        "clear_ms": 3896.426364,
+        "clear_ms": 2837.430697,
         "html_bytes": 578689,
         "links": 12000,
-        "set_ms": 765.669992,
+        "set_ms": 354.696779,
         "text_bytes": 289788
       },
       {
-        "clear_ms": 20.623212,
+        "clear_ms": 15.94648,
         "html_bytes": 578689,
         "links": 12000,
-        "set_ms": 22.546973,
+        "set_ms": 21.284284,
         "text_bytes": 289788
       }
     ],
     [
       {
-        "clear_ms": 2719.1396,
+        "clear_ms": 4018.173222,
         "html_bytes": 578689,
         "links": 12000,
-        "set_ms": 375.393977,
+        "set_ms": 329.524224,
         "text_bytes": 289788
       },
       {
-        "clear_ms": 20.252138,
+        "clear_ms": 11.64892,
         "html_bytes": 578689,
         "links": 12000,
-        "set_ms": 33.387172,
+        "set_ms": 22.784238,
         "text_bytes": 289788
       }
     ],
     [
       {
-        "clear_ms": 3495.8814500000003,
+        "clear_ms": 4564.767567999999,
         "html_bytes": 578689,
         "links": 12000,
-        "set_ms": 362.423154,
+        "set_ms": 551.5143059999999,
         "text_bytes": 289788
       },
       {
-        "clear_ms": 16.622476,
+        "clear_ms": 16.779626999999998,
         "html_bytes": 578689,
         "links": 12000,
-        "set_ms": 67.17983600000001,
+        "set_ms": 97.43697900000001,
         "text_bytes": 289788
       }
     ],
     [
       {
-        "clear_ms": 4092.9342110000002,
+        "clear_ms": 3070.981565,
         "html_bytes": 578689,
         "links": 12000,
-        "set_ms": 368.39640099999997,
+        "set_ms": 383.645615,
         "text_bytes": 289788
       },
       {
-        "clear_ms": 11.731464,
+        "clear_ms": 18.541587000000003,
         "html_bytes": 578689,
         "links": 12000,
-        "set_ms": 24.354666,
+        "set_ms": 34.917768,
         "text_bytes": 289788
       }
     ],
     [
       {
-        "clear_ms": 2818.140137,
+        "clear_ms": 4006.933442,
         "html_bytes": 578689,
         "links": 12000,
-        "set_ms": 1148.401056,
+        "set_ms": 436.00113200000004,
         "text_bytes": 289788
       },
       {
-        "clear_ms": 18.208591,
+        "clear_ms": 16.578757,
         "html_bytes": 578689,
         "links": 12000,
-        "set_ms": 22.006973,
+        "set_ms": 37.688319,
         "text_bytes": 289788
       }
     ],
     [
       {
-        "clear_ms": 4057.782919,
+        "clear_ms": 3442.523802,
         "html_bytes": 578689,
         "links": 12000,
-        "set_ms": 440.13451,
+        "set_ms": 544.6941330000001,
         "text_bytes": 289788
       },
       {
-        "clear_ms": 15.120645,
+        "clear_ms": 20.362713,
         "html_bytes": 578689,
         "links": 12000,
-        "set_ms": 30.556738,
+        "set_ms": 38.357081,
         "text_bytes": 289788
       }
     ],
     [
       {
-        "clear_ms": 3086.092028,
+        "clear_ms": 3508.361795,
         "html_bytes": 578689,
         "links": 12000,
-        "set_ms": 370.299494,
+        "set_ms": 386.693293,
         "text_bytes": 289788
       },
       {
-        "clear_ms": 19.87877,
+        "clear_ms": 17.761764,
         "html_bytes": 578689,
         "links": 12000,
-        "set_ms": 39.636604999999996,
+        "set_ms": 29.086803,
         "text_bytes": 289788
       }
     ],
     [
       {
-        "clear_ms": 3778.838204,
+        "clear_ms": 3254.53546,
         "html_bytes": 578689,
         "links": 12000,
-        "set_ms": 528.763599,
+        "set_ms": 545.7815929999999,
         "text_bytes": 289788
       },
       {
-        "clear_ms": 19.707256,
+        "clear_ms": 28.536203,
         "html_bytes": 578689,
         "links": 12000,
-        "set_ms": 35.365778,
+        "set_ms": 27.392171,
         "text_bytes": 289788
       }
     ]

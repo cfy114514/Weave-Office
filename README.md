@@ -11,7 +11,7 @@
 <p align="center">
   <b>One app for every document. Built for AI agents.</b><br>
   An open-source desktop office suite written in Rust: documents, spreadsheets, slides, PDF, Markdown, code and rich text,<br>
-  opened, edited and saved in one row of file tabs. The same binary is a command line that AI agents call directly. Path edits locate long documents and sparse sheets without reading unrelated content. Batch failures stay in memory, and saves check for external changes before publishing.
+  opened, edited and saved in one row of file tabs. The same executable lets scripts and AI agents read a paragraph by path or list populated cells in a sparse worksheet. It checks batches before writing and looks for external changes before replacing a file.
 </p>
 
 <p align="center">
@@ -45,7 +45,7 @@ Most of us bounce between a word processor, a spreadsheet, a slide tool, a PDF r
 
 - **One row of file tabs.** A contract, a quote, a pitch deck, a PDF invoice, your notes and a config file sit side by side, and you can open several of the same kind. Switch away and back, and the caret, selection, scroll position, zoom, undo history and unsaved changes are all still there.
 - **Search open tabs** with `Ctrl+Shift+O` on Windows or Linux and `⇧⌘O` on macOS. Type part of a filename or folder, then use ↑, ↓ and Enter to switch. Esc returns to your edit. The search includes unsaved tabs and only looks through open documents.
-- **One set of shared systems.** New, open, save, save as, close, quit, recent files, autosave, printing and dialogs are handled by one host, not by four apps each doing it their own way.
+- **Recover individual drafts.** After an unexpected exit, choose drafts by filename and folder or press Esc to decide later. Recovery opens a copy and leaves the original file untouched.
 - **AI can call it directly.** The app binary is also a command line. An AI agent can read, change and export documents by path without opening a window, and gets JSON back (see [Command line](#command-line-for-ai-agents-and-scripts)).
 - **One shared foundation.** Fonts, text shaping, rasterization, PDF output and metafile parsing exist once, so the download is smaller and the editors behave consistently.
 
@@ -179,7 +179,7 @@ Most project docs are currently in Chinese.
 
 - [Product goals and plan](PLAN.md)
 - [v0.1.5 review, reproduction steps and fixes (Chinese)](docs/review-v0.1.5.md)
-- [Text and HTML editor performance benchmarks](docs/performance.md)
+- [Editor, window and command-line benchmarks](docs/performance.md)
 - [Acceptance log](docs/acceptance.md): automated tests, hands-on checks and remaining work
 - [Command line](docs/cli.md) · [PDF capabilities](docs/pdf-capabilities.md) · [Fonts](docs/fonts.md) · [UI languages](docs/i18n.md)
 - [Upstream projects, pinned versions and hand-off notes](vendor/README.md)
