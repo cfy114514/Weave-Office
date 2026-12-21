@@ -25,19 +25,30 @@ Before packaging Windows x64, the build runs selected library tests,
 `host_integration` and `hosted_views` in release mode on Windows. They include a
 Windows sharing violation test covering all seven editors, conflict and retry
 checks, recovery, tab search and in-memory egui rendering with accessibility enabled.
-The text tests exercise rapid typing, mixed line endings and closing a document
-in the same frame as the last edit.
+The text tests exercise rapid typing, mixed line endings, lossy legacy encodings
+and closing a document in the same frame as the last edit.
 For local Windows x64 builds, pass `--test-host` to `scripts/build-windows-app.py`.
+
+MSVC builds delay-load `Windows.Data.Pdf.dll`. The print spooler checks the system
+copy for `PdfCreateRenderer` before submitting a job. Opening and exporting files
+can work on systems missing that component. The Windows x64 build checks that
+the system entry point is available on its runner without sending a print job.
 
 For Windows x64 the installer and ZIP use the same executable and licenses.
 The Windows job compares every extracted file to the installed copy and runs
 the file checks on both programs. To use the ZIP, extract the entire folder and
 launch `weave-office.exe`. It uses the same per-user settings as the installed app.
 
+The x64 installation job also starts a copy of the extracted executable with
+`--smoke-startup`. It renders three frames and exits normally. The job checks
+that a new profile with Chinese characters in its path contains valid settings.
+This test uses a pinned, SHA-256 verified Mesa software OpenGL driver in a
+temporary folder. The driver stays on the test runner.
+
 Each platform runs [the same file checks](../scripts/smoke-release.py) against
 the installed, mounted or extracted executable. These check redirected UTF-8 JSON,
 spreadsheet cell coordinates in the saved XML, sparse data up to XFD1048576,
-failed batches, UTF-16 text edits, paragraph styles, presentation XML, PDF
+failed batches, writer locks, UTF-16 text edits, paragraph styles, presentation XML, PDF
 creation and failed export rollback.
 Run them locally with `python3 scripts/smoke-release.py PATH_TO_WEAVE_OFFICE`.
 

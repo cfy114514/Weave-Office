@@ -229,6 +229,37 @@ jobs:
             if (Test-Path -LiteralPath $notice.FullName) { throw "Stale notice $($notice.FullName)" }
           }
 
+      - name: Render a Windows x64 window and check the first-run settings
+        if: matrix.arch == 'x64'
+        shell: pwsh
+        timeout-minutes: 6
+        run: |
+          # Hosted runners lack accelerated OpenGL. Use a pinned Mesa build
+          # only beside a disposable copy of the verified executable.
+          $stage = New-Item -ItemType Directory -Path "$env:RUNNER_TEMP\Window test"
+          $mesa = Join-Path $stage.FullName 'mesa.7z'
+          $url = 'https://github.com/pal1000/mesa-dist-win/releases/download/26.3.2/mesa3d-26.3.2-release-msvc.7z'
+          Invoke-WebRequest -Uri $url -OutFile $mesa -MaximumRetryCount 3 -RetryIntervalSec 3
+          $expected = 'c84f03ab5732298821e9d72c9d459f5301a1f1a98ce9a195f0e5fabfc8056d08'
+          if ((Get-FileHash $mesa -Algorithm SHA256).Hash -ne $expected) { throw 'Unexpected Mesa digest' }
+          7z e -y "-o$($stage.FullName)" $mesa 'x64\opengl32.dll' 'x64\libgallium_wgl.dll'
+          if ($LASTEXITCODE -ne 0) { throw 'Mesa extraction failed' }
+          $standalone = Get-Item "$env:RUNNER_TEMP\Unpacked Weave Office\*-windows-x64\weave-office.exe"
+          $app = Join-Path $stage.FullName 'weave-office.exe'
+          Copy-Item -LiteralPath $standalone.FullName -Destination $app
+          $env:GALLIUM_DRIVER = 'llvmpipe'
+          $env:LOCALAPPDATA = Join-Path $stage.FullName '测试用户'
+          $process = Start-Process $app -ArgumentList '--smoke-startup' -WorkingDirectory $stage.FullName -PassThru
+          if (!$process.WaitForExit(90000)) {
+            $process.Kill($true)
+            throw 'Window did not close after rendering three frames'
+          }
+          if ($process.ExitCode -ne 0) { throw "Window startup failed with code $($process.ExitCode)" }
+          $settings = Get-Content -Raw -LiteralPath "$env:LOCALAPPDATA\Weave Office\settings.json" | ConvertFrom-Json
+          if ($settings.scale -le 0 -or !$settings.theme -or !$settings.language) {
+            throw 'Window did not write valid settings'
+          }
+
   attach:
     name: Attach builds and checksums to the draft
     if: inputs.attach_to_draft && github.ref == format('refs/heads/{0}', github.event.repository.default_branch)
