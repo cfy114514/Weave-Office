@@ -72,10 +72,24 @@ A batch is a JSON list of steps, any mix of `{"set": "<path>", "props": {…}}`,
 | presentation | `/slide[N]`, `/slide[N]/shape[M]`, `shape[@id=ID]`, `shape[@name=Title 1]` | slide (layout, title, shapes, notes), shape |
 | PDF | `/page[N]` | page size, rotation and text |
 
-Each batch item has one operation. Choose at most one insertion position
+Each batch item has one operation. Unknown step fields, duplicate keys and
+conflicting parameters fail validation. For instance, `if` has no meaning on
+a removal step. Supply each option with a value only once. Use the inline
+form `--password=VALUE` if the value starts with `--`.
+
+Choose at most one insertion position
 (`after` or `before` with a sibling path, or a positive integer `index`). Positions refer
 to the current document after the earlier steps. A sheet can be anchored by
-name or by index. Use `x` and `y` for text on a slide or PDF page.
+name or by index. Index 1 inserts at the start. One past the last item appends.
+A larger index fails. Document indexes here count paragraphs. Use `x` and `y`
+for text on a slide or PDF page.
+
+For `set`, choose either one scalar `value` or a nonempty array of nonempty
+rows in `values`. A single cell such as `B2` is a starting point. A range such
+as `A1:B2` or `B2:A1` starts at its top-left cell and bounds the write. Even
+`A1:A1` limits the write to one cell. A matrix that would cross the range or
+worksheet edge fails before the first value is written. Cells outside a
+smaller matrix keep their values. Use `null` to clear an individual value.
 
 For large files, use the smallest path you need. Paragraph and table paths
 reach the entire body, including blocks beyond the engine's inspection preview.
@@ -89,7 +103,7 @@ slash or an invalid selector fails before the change.
 | Node | Properties |
 |---|---|
 | paragraph `/body/p[N]` | `text style align bold italic underline strike font size color highlight` |
-| `add /body --type` | `paragraph`, `heading` (`level=1..9`), `title`, `table` (`rows cols`), `pagebreak` |
+| `add /body --type` | `paragraph`, `heading` (`level=1..9`), `title`, `table` (`rows=1..1000 cols=1..63`), `pagebreak` |
 | cell or range `/Sheet1/A1`, `/Sheet1/A1:C3` | `value` (text, number or `=formula`), `values:=[[…]]` (from the top-left cell), `bold italic underline color fill font size format align wrap merge` |
 | sheet `/Sheet1` | `name tabColor`; `add / --type sheet name=…`; `remove /Sheet1/A1:B2` clears the cells |
 | slide `/slide[N]` | `layout notes hidden`; `add / --type slide layout= title= body=` |

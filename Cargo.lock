@@ -8034,6 +8034,7 @@ dependencies = [
  "deckcraft-engine",
  "gridcraft-engine",
  "pdfcraft-automation",
+ "serde",
  "serde_json",
  "tempfile",
  "weave-workspace",

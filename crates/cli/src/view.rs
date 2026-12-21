@@ -86,7 +86,7 @@ fn bad_path(path: &str, why: &str) -> CliError {
         .suggest("run `weave-office view <file> outline` to see the paths in a document")
 }
 
-fn out_of_range(what: &str, n: usize, count: usize) -> CliError {
+pub(crate) fn out_of_range(what: &str, n: usize, count: usize) -> CliError {
     let range = if count == 0 {
         format!("there are no {what}s")
     } else {

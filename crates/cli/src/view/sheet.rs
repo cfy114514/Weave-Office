@@ -17,14 +17,40 @@ pub(crate) fn workbook(doc: &Doc) -> Result<&Workbook, CliError> {
 pub(crate) struct Target {
     pub index: usize,
     pub name: String,
-    pub address: Option<String>,
+    pub address: Option<Address>,
+}
+
+/// Keep the distinction between a fill anchor (A1) and an explicit limit
+/// (A1:A1). Both parse to the same RangeRef. Always use its normalized corners.
+pub(crate) struct Address {
+    pub bounds: RangeRef,
+    pub explicit: bool,
+}
+
+impl Address {
+    fn parse(text: &str) -> Option<Self> {
+        Some(Self {
+            bounds: RangeRef::parse(text)?,
+            explicit: text.contains(':'),
+        })
+    }
+
+    pub fn a1(&self) -> String {
+        if self.explicit && self.bounds.is_single() {
+            format!("{0}:{0}", self.bounds.start)
+        } else {
+            self.bounds.a1()
+        }
+    }
 }
 
 pub(crate) fn resolve(doc: &Doc, path: &str, steps: &[Step]) -> Result<Target, CliError> {
     let (sheet, address) = match steps {
         [sheet] => (sheet, None),
-        [sheet, cell] if cell.is_plain() && RangeRef::parse(&cell.name).is_some() => {
-            (sheet, Some(cell.name.trim().to_ascii_uppercase()))
+        [sheet, cell] if cell.is_plain() => {
+            let address = Address::parse(&cell.name)
+                .ok_or_else(|| bad_path(path, "use an A1 address such as B2 or A1:C3"))?;
+            (sheet, Some(address))
         }
         _ => {
             return Err(bad_path(
@@ -58,8 +84,9 @@ pub(super) fn get(doc: &mut Doc, path: &str, steps: &[Step]) -> Result<Value, Cl
         name,
         address,
     } = resolve(doc, path, steps)?;
-    if let Some(a1) = address {
-        let mut node = if a1.contains(':') {
+    if let Some(address) = address {
+        let a1 = address.a1();
+        let mut node = if address.explicit {
             doc.execute("sheet.read", json!({"sheet":name,"range":a1}))?
         } else {
             doc.execute("cell.get", json!({"sheet":name,"cell":a1}))?

@@ -1383,3 +1383,265 @@ fn text_batch_preview_stops_at_unicode_boundaries_without_changing_json() {
     assert_eq!(reply["data"]["results"][1]["result"]["value"], long);
     assert_eq!(reply["notes"][0], "dry run: nothing written");
 }
+
+#[test]
+fn matrix_edits_use_the_same_normalized_corners_as_reads_and_formatting() {
+    let temp = tempfile::tempdir().unwrap();
+    let d = temp.path();
+    ok(d, &["create", "grid.xlsx"]);
+    ok(
+        d,
+        &[
+            "set",
+            "grid.xlsx",
+            "/Sheet1/A1",
+            "values:=[[1,2,3],[4,5,6],[7,8,9]]",
+        ],
+    );
+    for path in ["/sheet[1]/B2:A1", "/Sheet1/$B$1:$A$2", "/Sheet1/a2:b1"] {
+        let reply = ok(
+            d,
+            &[
+                "set",
+                "grid.xlsx",
+                path,
+                "values:=[[11,12],[21,22]]",
+                "bold=true",
+            ],
+        );
+        assert_eq!(reply["node"]["path"], "/Sheet1/A1:B2");
+        assert_eq!(reply["node"]["values"], json!([[11.0, 12.0], [21.0, 22.0]]));
+        let reopened = ok(d, &["get", "grid.xlsx", "/Sheet1/A1:C3"]);
+        assert_eq!(
+            reopened["values"],
+            json!([[11.0, 12.0, 3.0], [21.0, 22.0, 6.0], [7.0, 8.0, 9.0]])
+        );
+    }
+    let one = ok(
+        d,
+        &["set", "grid.xlsx", "/Sheet1/B2:B2", "values:=[[false]]"],
+    );
+    assert_eq!(one["node"]["values"], json!([[false]]));
+    ok(
+        d,
+        &[
+            "set",
+            "grid.xlsx",
+            "/Sheet1/XFC1048575",
+            "values:=[[1,2],[3,4]]",
+        ],
+    );
+    let corner = ok(d, &["get", "grid.xlsx", "/Sheet1/XFD1048576"]);
+    assert_eq!(corner["value"], 4.0);
+}
+
+#[test]
+fn invalid_matrices_never_write_partial_cells_or_an_output_copy() {
+    let temp = tempfile::tempdir().unwrap();
+    let d = temp.path();
+    ok(d, &["create", "grid.xlsx"]);
+    let original = std::fs::read(d.join("grid.xlsx")).unwrap();
+    for (address, values) in [
+        ("A1:B1", "[[1,2,3]]"),
+        ("B2:A1", "[[1],[2,3,4]]"),
+        ("A1:A1", "[[1],[2]]"),
+        ("XFD1", "[[1,2]]"),
+        ("C1048576", "[[1],[2]]"),
+        ("A1", "[1,2]"),
+        ("A1", "[]"),
+        ("A1", "[[]]"),
+        ("A1", "[[{}]]"),
+        ("A1", "[[[]]]"),
+    ] {
+        let (_, error) = err(
+            d,
+            &[
+                "set",
+                "grid.xlsx",
+                &format!("/Sheet1/{address}"),
+                &format!("values:={values}"),
+            ],
+            "",
+        );
+        assert_eq!(error["code"], "invalid_params");
+    }
+    err(
+        d,
+        &[
+            "set",
+            "grid.xlsx",
+            "/Sheet1/A1",
+            "value=first",
+            "values:=[[1,2]]",
+        ],
+        "",
+    );
+    err(d, &["set", "grid.xlsx", "/Sheet1/A1", "value:=[1,2]"], "");
+    let steps = r#"[{"set":"/Sheet1/C1","props":{"value":"edited"}},{"set":"/Sheet1/A1:B1","props":{"values":[[11,12,13]]}}]"#;
+    let (_, error) = err(d, &["batch", "grid.xlsx", "--out", "copy.xlsx"], steps);
+    assert_eq!(
+        error["details"]["results"][1]["error"]["code"],
+        "invalid_params"
+    );
+    assert!(!d.join("copy.xlsx").exists());
+    assert_eq!(std::fs::read(d.join("grid.xlsx")).unwrap(), original);
+}
+
+#[test]
+fn deleting_a_heading_keeps_its_neighbours_formatting_after_reopen() {
+    let temp = tempfile::tempdir().unwrap();
+    let d = temp.path();
+    ok(d, &["create", "chapters.docx"]);
+    let steps = r#"[{"add":"/body","type":"heading","props":{"text":"第一章","level":3}},
+        {"add":"/body","type":"paragraph","props":{"text":"内容","bold":true,"align":"right"}},
+        {"add":"/body","type":"heading","props":{"text":"第二章","level":2}}]"#;
+    let (code, out) = cli(d, &["batch", "chapters.docx"], steps);
+    assert_eq!(code, 0, "{out}");
+    let before = ok(d, &["get", "chapters.docx", "/body/p[2]"]);
+    ok(d, &["remove", "chapters.docx", "/body/p[1]"]);
+    let after = ok(d, &["get", "chapters.docx", "/body/p[1]"]);
+    assert_eq!(after["style"], "Normal");
+    assert_eq!(after["text"], before["text"]);
+    assert_eq!(after["runs"], before["runs"]);
+    let Doc::Word(session) = Doc::open(&d.join("chapters.docx"), None).unwrap() else {
+        unreachable!()
+    };
+    let align = session.doc.body[0].as_para().unwrap().props.align;
+    assert_eq!(align, Some(wordcraft_doc::Align::Right));
+    ok(d, &["remove", "chapters.docx", "/body/block[1]"]);
+    let last = ok(d, &["get", "chapters.docx", "/body/p[1]"]);
+    assert_eq!(last["style"], "Heading2");
+    assert_eq!(last["text"], "第二章");
+}
+
+#[test]
+fn unambiguous_switches_and_dry_runs_are_required_before_opening_a_file() {
+    let temp = tempfile::tempdir().unwrap();
+    let d = temp.path();
+    ok(d, &["create", "grid.xlsx"]);
+    let original = std::fs::read(d.join("grid.xlsx")).unwrap();
+    for flags in [
+        &["--password", "--dry-run"][..],
+        &["--password", "--json"],
+        &["--out", "-i", "steps.json"],
+        &["--out", "copy.xlsx", "-o", "other.xlsx"],
+        &["--force"],
+        &["--type", "sheet"],
+        &["--index", "1"],
+        &["--commands", "[]"],
+        &["value=overwritten"],
+        &["--params", r#"{"value":false}"#],
+        &["--params", "{}", "--params", "{}"],
+    ] {
+        let mut args = vec!["set", "grid.xlsx", "/Sheet1/A1", "value=edited"];
+        args.extend_from_slice(flags);
+        let (code, _) = err(d, &args, "");
+        assert_eq!(code, 2, "{args:?}");
+    }
+    ok(
+        d,
+        &[
+            "set",
+            "grid.xlsx",
+            "/Sheet1/A1",
+            "value=safe",
+            "--password=--literal",
+            "--dry-run",
+        ],
+    );
+    err(
+        d,
+        &[
+            "batch",
+            "grid.xlsx",
+            "--commands",
+            "[]",
+            "--input",
+            "steps.json",
+        ],
+        "",
+    );
+    assert_eq!(std::fs::read(d.join("grid.xlsx")).unwrap(), original);
+    assert_eq!(std::fs::read_dir(d).unwrap().count(), 1);
+}
+
+#[test]
+fn rejects_ignored_fields_and_unintended_removals_in_batches() {
+    let temp = tempfile::tempdir().unwrap();
+    let d = temp.path();
+    ok(d, &["create", "grid.xlsx"]);
+    ok(d, &["set", "grid.xlsx", "/Sheet1/A1", "value=keep"]);
+    let original = std::fs::read(d.join("grid.xlsx")).unwrap();
+    for batch in [
+        r#"[{"remove":"/Sheet1/A1","if":false}]"#,
+        r#"[{"remove":"/Sheet1/B2","remove":"/Sheet1/A1"}]"#,
+        r#"[{"set":"/Sheet1/A1","props":{"value":"first","val\u0075e":"second"}}]"#,
+        r#"{"commands":[{"remove":"/Sheet1/A1"}],"dry_run":true}"#,
+        r#"[{"add":"/","type":"sheet","prosp":{"name":"ignored"}}]"#,
+        r#"[{"get":"/Sheet1","props":{}}]"#,
+        r#"[{"command":"cell.set","params":{"cell":"A1","input":"no"},"args":{}}]"#,
+        r#"[{"op":"cell.set","args":null}]"#,
+        r#"[{"set":"/Sheet1/A1","props":{"value":"no"},"before":"/Sheet1"}]"#,
+    ] {
+        let (_, error) = err(d, &["batch", "grid.xlsx", "--keep-going"], batch);
+        assert_eq!(error["code"], "invalid_params", "{batch}");
+    }
+    assert_eq!(std::fs::read(d.join("grid.xlsx")).unwrap(), original);
+    let batch = r#"{"commands":[{"op":"cell.set","args":{"cell":"A1","input":"yes"}}]}"#;
+    assert_eq!(cli(d, &["batch", "grid.xlsx"], batch).0, 0);
+    assert_eq!(ok(d, &["get", "grid.xlsx", "/Sheet1/A1"])["value"], "yes");
+}
+
+#[test]
+fn insertion_positions_sizes_and_properties_are_checked_instead_of_clamped() {
+    let temp = tempfile::tempdir().unwrap();
+    let d = temp.path();
+    for (name, parent, kind, property) in [
+        ("doc.docx", "/body", "heading", "level=0"),
+        ("doc.docx", "/body", "heading", "level=10"),
+        ("doc.docx", "/body", "heading", "level=NaN"),
+        ("doc.docx", "/body", "paragraph", "size=inf"),
+        ("doc.docx", "/body", "table", "rows=1.2"),
+        ("doc.docx", "/body", "table", "cols=64"),
+        ("doc.docx", "/body", "table", "row=2"),
+        ("doc.docx", "/body", "pagebreak", "text=lost"),
+        ("grid.xlsx", "/", "sheet", "nmae=lost"),
+        ("grid.xlsx", "/", "sheet", "--index=3"),
+        ("doc.docx", "/body", "paragraph", "--index=3"),
+        ("slides.pptx", "/", "slide", "--index=99"),
+        ("file.pdf", "/", "page", "--index=99"),
+    ] {
+        let path = d.join(name);
+        if !path.exists() {
+            ok(d, &["create", name]);
+        }
+        let original = std::fs::read(&path).unwrap();
+        err(d, &["add", name, parent, "--type", kind, property], "");
+        assert_eq!(std::fs::read(&path).unwrap(), original);
+    }
+    ok(
+        d,
+        &[
+            "add",
+            "grid.xlsx",
+            "/",
+            "--type=sheet",
+            "name=end",
+            "--index=2",
+        ],
+    );
+    err(d, &["set", "file.pdf", "/page[1]", "rotate=90.5"], "");
+    err(
+        d,
+        &[
+            "add",
+            "file.pdf",
+            "/page[1]",
+            "--type=text",
+            "text=oops",
+            "x=1",
+            "at:=[2,3]",
+        ],
+        "",
+    );
+}

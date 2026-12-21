@@ -6,6 +6,7 @@ description = "Weave Office command line: create, read and change documents, spr
 publish = false
 
 [dependencies]
+serde = "1"
 serde_json = "1"
 weave-workspace = { path = "../workspace" }
 wordcraft-engine = { path = "../../vendor/wordcraft/crates/engine" }

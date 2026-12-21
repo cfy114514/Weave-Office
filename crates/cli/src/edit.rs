@@ -29,7 +29,8 @@ impl Position {
     ) -> Result<usize, CliError> {
         match self {
             Self::End => Ok(count),
-            Self::Index(n) => Ok(n.saturating_sub(1).min(count)),
+            Self::Index(n) if (1..=count + 1).contains(n) => Ok(n - 1),
+            Self::Index(n) => Err(view::out_of_range("insertion position", *n, count + 1)),
             Self::Before(path) => resolve(path),
             Self::After(path) => resolve(path).map(|i| i + 1),
         }
@@ -63,9 +64,22 @@ impl<'a> Log<'a> {
 }
 
 fn unsupported(kind: &str, prop: &str, known: &[&str]) -> CliError {
+    if known.is_empty() {
+        return CliError::new(
+            "invalid_params",
+            format!("{kind} takes no properties (got `{prop}`)"),
+        );
+    }
     CliError::new("invalid_params", format!("{kind} has no property `{prop}`"))
         .suggest(format!("properties: {}", known.join(", ")))
         .with_candidates(crate::suggest::closest(prop, known.iter().copied(), 3))
+}
+
+fn check_props(kind: &str, props: &Map<String, Value>, known: &[&str]) -> Result<(), CliError> {
+    if let Some(k) = props.keys().find(|k| !known.contains(&k.as_str())) {
+        return Err(unsupported(kind, k, known));
+    }
+    Ok(())
 }
 
 fn as_text(v: &Value) -> String {
@@ -92,9 +106,31 @@ fn as_num(key: &str, v: &Value) -> Result<f64, CliError> {
     v.as_f64()
         .or_else(|| {
             v.as_str()
-                .and_then(|s| s.trim_end_matches("pt").parse().ok())
+                .and_then(|s| s.strip_suffix("pt").unwrap_or(s).parse().ok())
         })
-        .ok_or_else(|| CliError::new("invalid_params", format!("{key}: give a number")))
+        .filter(|n| n.is_finite())
+        .ok_or_else(|| CliError::new("invalid_params", format!("{key}: give a finite number")))
+}
+
+/// The insert commands silently clamp out-of-range counts. Report the
+/// requested edit as invalid instead of creating a differently sized object.
+fn count_prop(
+    key: &str,
+    value: Option<&Value>,
+    default: usize,
+    max: usize,
+) -> Result<usize, CliError> {
+    let Some(value) = value else {
+        return Ok(default);
+    };
+    let n = value.as_f64().or_else(|| value.as_str()?.parse().ok());
+    match n {
+        Some(n) if n.fract() == 0.0 && (1.0..=max as f64).contains(&n) => Ok(n as usize),
+        _ => Err(CliError::new(
+            "invalid_params",
+            format!("{key}: give a whole number from 1 to {max}"),
+        )),
+    }
 }
 
 /// `#RRGGBB` → `RRGGBB` (document engine) or the other way round.
@@ -258,9 +294,7 @@ mod word {
 
     /// Apply `props` to the paragraph at engine block `i`.
     pub(super) fn apply(log: &mut Log, i: u64, props: &Map<String, Value>) -> Result<(), CliError> {
-        if let Some(p) = props.keys().find(|k| !PROPS.contains(&k.as_str())) {
-            return Err(unsupported("a paragraph", p, PROPS));
-        }
+        check_props("a paragraph", props, PROPS)?;
         if let Some(t) = props.get("text") {
             let len = para_len(log, i)?;
             select_all(log, i, len)?;
@@ -347,19 +381,17 @@ mod word {
         let mut props = props.clone();
         match kind {
             "paragraph" | "p" | "para" => {}
-            "heading" | "title" => {
-                let level = props
-                    .remove("level")
-                    .map(|l| as_num("level", &l))
-                    .transpose()?
-                    .unwrap_or(1.0) as u32;
-                props.entry("style").or_insert(json!(if kind == "title" {
-                    "Title".to_string()
-                } else {
-                    format!("Heading{}", level.clamp(1, 9))
-                }));
+            "heading" => {
+                let level = count_prop("level", props.remove("level").as_ref(), 1, 9)?;
+                props
+                    .entry("style")
+                    .or_insert_with(|| json!(format!("Heading{level}")));
             }
-            "table" | "pagebreak" | "break" => {}
+            "title" => {
+                props.entry("style").or_insert(json!("Title"));
+            }
+            "table" => check_props("a table", &props, &["rows", "cols"])?,
+            "pagebreak" | "break" => check_props("a page break", &props, &[])?,
             other => {
                 return Err(CliError::new(
                     "invalid_params",
@@ -367,6 +399,9 @@ mod word {
                 )
                 .suggest("types: paragraph, heading, table, pagebreak"));
             }
+        }
+        if !matches!(kind, "table" | "pagebreak" | "break") {
+            check_props("a paragraph", &props, PROPS)?;
         }
         let blocks = view::word::blocks(doc)?;
         // Resolve anchors before taking a mutable borrow for the edit.
@@ -392,12 +427,22 @@ mod word {
             Position::End => (last, false),
             Position::After(p) => (find(p)?, false),
             Position::Before(p) => (find(p)?, true),
-            Position::Index(n) => blocks
-                .iter()
-                .enumerate()
-                .filter_map(|(i, b)| b.as_para().map(|p| (i as u64, p.len() as u64)))
-                .nth(n.saturating_sub(1))
-                .map_or((last, false), |para| (para, true)),
+            Position::Index(n) => {
+                let mut paras = blocks
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, b)| b.as_para().map(|p| (i as u64, p.len() as u64)));
+                match paras.nth(n - 1) {
+                    Some(para) => (para, true),
+                    None => {
+                        let end = blocks.iter().filter(|b| b.as_para().is_some()).count() + 1;
+                        if *n != end {
+                            return Err(view::out_of_range("paragraph position", *n, end));
+                        }
+                        (last, false)
+                    }
+                }
+            }
         };
         let mut log = Log::new(doc);
         let new_index = if only_empty && matches!(at, Position::End) {
@@ -415,21 +460,11 @@ mod word {
         };
         match kind {
             "table" => {
-                let rows = props
-                    .get("rows")
-                    .map(|v| as_num("rows", v))
-                    .transpose()?
-                    .unwrap_or(2.0);
-                let cols = props
-                    .get("cols")
-                    .map(|v| as_num("cols", v))
-                    .transpose()?
-                    .unwrap_or(2.0);
+                let rows = count_prop("rows", props.get("rows"), 2, 1000)?;
+                let cols =
+                    count_prop("cols", props.get("cols"), 2, wordcraft_doc::table::MAX_COLS)?;
                 log.run("para.normal", json!({}))?;
-                log.run(
-                    "insert.table",
-                    json!({"rows": rows as u64, "cols": cols as u64}),
-                )?;
+                log.run("insert.table", json!({"rows": rows, "cols": cols}))?;
             }
             "pagebreak" | "break" => {
                 log.run("text.pageBreak", json!({}))?;
@@ -465,7 +500,14 @@ mod word {
         let (i, len, table) = block(doc, path, steps)?;
         let blocks = view::word::blocks(doc)?;
         let at = i as usize;
-        let next_para = blocks.get(at + 1).is_some_and(|b| b.as_para().is_some());
+        // The engine joins paragraphs like a keyboard Delete and keeps the
+        // first mark's formatting. Removing a whole block by path must retain
+        // the surviving neighbour's style, list, alignment and typing mark.
+        let count = blocks.len();
+        let next = blocks
+            .get(at + 1)
+            .and_then(|b| b.as_para())
+            .map(|p| (p.props.clone(), p.mark.clone()));
         let prev_len = at
             .checked_sub(1)
             .and_then(|j| blocks[j].as_para())
@@ -477,12 +519,27 @@ mod word {
                 json!({"pos": {"story": "body", "path": [i, 0, 0, 0], "off": 0}}),
             )?;
             log.run("table.deleteTable", json!({}))?;
-        } else if next_para {
+        } else if let Some((props, mark)) = next {
             log.run(
                 "select.range",
                 json!({"anchor": pos(i, 0), "focus": pos(i + 1, 0)}),
             )?;
             log.run("text.delete", json!({}))?;
+            // Track Changes can retain the paragraph as a marked deletion.
+            if let Doc::Word(session) = &mut *log.doc
+                && session.doc.body.len() == count - 1
+            {
+                let survivor = session
+                    .doc
+                    .para_mut(wordcraft_doc::StoryRef::Body, &wordcraft_doc::Path::top(at))
+                    .map_err(|e| CliError::new("engine", e.to_string()))?;
+                if survivor.props != props || survivor.mark != mark {
+                    survivor.props = props;
+                    survivor.mark = mark;
+                    survivor.touch();
+                    session.relayout();
+                }
+            }
         } else if let Some(pl) = prev_len {
             let pi = i - 1;
             log.run(
@@ -506,6 +563,7 @@ mod word {
 
 mod sheet {
     use super::*;
+    use gridcraft_engine::core::{MAX_COLS, MAX_ROWS};
 
     const CELL_PROPS: &[&str] = &[
         "value",
@@ -524,6 +582,54 @@ mod sheet {
     ];
     const SHEET_PROPS: &[&str] = &["name", "tabColor"];
 
+    fn scalar(value: &Value) -> bool {
+        !matches!(value, Value::Object(_) | Value::Array(_))
+    }
+
+    /// range.setValues takes only a starting cell. It silently skips cells
+    /// beyond the grid, so validate the entire footprint before dispatch.
+    fn check_values(address: &view::sheet::Address, values: &Value) -> Result<(), CliError> {
+        let bad = || {
+            CliError::new(
+                "invalid_params",
+                "values must be a nonempty list of nonempty rows of strings, numbers, booleans or null",
+            )
+        };
+        let range = address.bounds;
+        let (height, width) = if address.explicit {
+            (range.height(), range.width())
+        } else {
+            (MAX_ROWS - range.start.row, MAX_COLS - range.start.col)
+        };
+        let rows = values
+            .as_array()
+            .filter(|r| !r.is_empty())
+            .ok_or_else(bad)?;
+        let overflow = || {
+            CliError::new(
+                "invalid_params",
+                format!(
+                    "values exceed {} (at most {height} rows and {width} columns)",
+                    address.a1()
+                ),
+            )
+            .suggest("choose a larger range or a single starting cell with room for every value")
+        };
+        if rows.len() > height as usize {
+            return Err(overflow());
+        }
+        for row in rows {
+            let cells = row.as_array().filter(|r| !r.is_empty()).ok_or_else(bad)?;
+            if cells.len() > width as usize {
+                return Err(overflow());
+            }
+            if !cells.iter().all(scalar) {
+                return Err(bad());
+            }
+        }
+        Ok(())
+    }
+
     pub(super) fn set(
         doc: &mut Doc,
         path: &str,
@@ -532,10 +638,8 @@ mod sheet {
     ) -> Result<Value, CliError> {
         let view::sheet::Target { name, address, .. } = view::sheet::resolve(doc, path, steps)?;
         let mut log = Log::new(doc);
-        let Some(range) = address else {
-            if let Some(p) = props.keys().find(|k| !SHEET_PROPS.contains(&k.as_str())) {
-                return Err(unsupported("a sheet", p, SHEET_PROPS));
-            }
+        let Some(address) = address else {
+            check_props("a sheet", props, SHEET_PROPS)?;
             // The tab colour first: renaming changes the name the sheet is found by.
             if let Some(v) = props.get("tabColor") {
                 log.run(
@@ -548,29 +652,22 @@ mod sheet {
             }
             return Ok(reply(path, log, None));
         };
-        if let Some(p) = props.keys().find(|k| !CELL_PROPS.contains(&k.as_str())) {
-            return Err(unsupported("a cell", p, CELL_PROPS));
-        }
-        let start = range.split(':').next().unwrap_or(&range).to_string();
+        check_props("a cell", props, CELL_PROPS)?;
+        let range = address.a1();
+        let start = address.bounds.start.a1();
         if let Some(v) = props.get("value") {
-            if range.contains(':') {
+            if props.contains_key("values") || address.explicit || !scalar(v) {
                 return Err(CliError::new(
                     "invalid_params",
-                    "a range takes values:=[[…]]; value= is for one cell",
+                    "use value= for one scalar in a single cell or values:=[[…]] for multiple cells",
                 ));
             }
             log.run(
                 "cell.set",
                 json!({"sheet": name, "cell": start, "input": as_text(v)}),
             )?;
-        }
-        if let Some(v) = props.get("values") {
-            if !v.is_array() {
-                return Err(CliError::new(
-                    "invalid_params",
-                    "values is a list of rows: values:='[[1,2],[3,4]]'",
-                ));
-            }
+        } else if let Some(v) = props.get("values") {
+            check_values(&address, v)?;
             log.run(
                 "range.setValues",
                 json!({"sheet": name, "range": start, "values": v}),
@@ -655,6 +752,7 @@ mod sheet {
             )
             .suggest("cells already exist: change them with set /Sheet1/A1 value=…"));
         }
+        check_props("a new sheet", props, &["name"])?;
         let mut p = json!({});
         if let Some(n) = props.get("name") {
             p["name"] = json!(as_text(n));
@@ -686,7 +784,7 @@ mod sheet {
             None => log.run("home.deleteSheet", json!({"sheet": name}))?,
             Some(cells) => {
                 log.run("sheet.activate", json!({"sheet": name}))?;
-                log.run("edit.clearContents", json!({"range": cells}))?
+                log.run("edit.clearContents", json!({"range": cells.a1()}))?
             }
         };
         Ok(reply(path, log, None))
@@ -877,6 +975,7 @@ mod slides {
                 Ok(reply(&format!("/slide[{}]", at + 1), log, None))
             }
             ("textbox" | "text" | "shape", 1) if steps[0].name == "slide" => {
+                check_props("a text box", props, SHAPE_PROPS)?;
                 let (slide, _) = target(doc, parent, steps)?;
                 let mut log = Log::new(doc);
                 log.run("slide.go", json!({"index": slide}))?;
@@ -955,10 +1054,20 @@ mod pdf {
         let mut log = Log::new(doc);
         for (k, v) in props {
             match k.as_str() {
-                "rotate" | "rotation" => log.run(
-                    "page_rotate",
-                    json!({"pages": [n], "degrees": as_num(k, v)? as i64}),
-                )?,
+                "rotate" | "rotation" => {
+                    let degrees = as_num(k, v)?;
+                    if props.len() != 1 || degrees % 90.0 != 0.0 || degrees.abs() > i32::MAX as f64
+                    {
+                        return Err(CliError::new(
+                            "invalid_params",
+                            "give one rotation in multiples of 90 degrees",
+                        ));
+                    }
+                    log.run(
+                        "page_rotate",
+                        json!({"pages":[n], "degrees":degrees as i32}),
+                    )?
+                }
                 other => return Err(unsupported("a page", other, &["rotate"])),
             };
         }
@@ -991,6 +1100,36 @@ mod pdf {
                 Ok(reply(&format!("/page[{at}]"), log, None))
             }
             ("text", 1) if steps[0].name == "page" => {
+                check_props(
+                    "PDF text",
+                    props,
+                    &[
+                        "text",
+                        "x",
+                        "y",
+                        "at",
+                        "rect",
+                        "width",
+                        "size",
+                        "font",
+                        "bold",
+                        "italic",
+                        "color",
+                        "align",
+                        "aligns",
+                        "char_spacing",
+                    ],
+                )?;
+                let xy = props.contains_key("x") || props.contains_key("y");
+                let rect = props.contains_key("rect");
+                if (xy && props.contains_key("at"))
+                    || (rect && (xy || props.contains_key("at") || props.contains_key("width")))
+                {
+                    return Err(CliError::new(
+                        "invalid_params",
+                        "choose x/y, at or rect for PDF text placement",
+                    ));
+                }
                 let n = page(doc, parent, steps)?;
                 let mut p: Map<String, Value> = props
                     .iter()

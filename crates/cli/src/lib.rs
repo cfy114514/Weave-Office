@@ -8,6 +8,7 @@
 pub mod edit;
 pub mod engines;
 pub mod error;
+mod input;
 pub mod save;
 pub mod suggest;
 pub mod view;
@@ -96,7 +97,7 @@ pub fn is_cli(args: &[OsString]) -> bool {
                 first,
                 "--json" | "--dry-run" | "--keep-going" | "--force" | "--save"
             ))
-            && !Path::new(first).exists()
+            && !Path::new(first).is_file()
     })
 }
 
@@ -298,26 +299,48 @@ impl Opts {
     fn parse(args: &[String]) -> Result<Opts, CliError> {
         let mut o = Opts::default();
         let mut it = args.iter();
-        let value = |it: &mut std::slice::Iter<String>, flag: &str| {
-            it.next()
-                .cloned()
-                .ok_or_else(|| CliError::usage(format!("{flag} needs a value")))
-        };
-        // Positionals end at the command id for `run`; after that, bare words are parameters.
-        while let Some(a) = it.next() {
-            match a.as_str() {
-                "--json" => o.json = true,
-                "--dry-run" => o.dry_run = true,
-                "--keep-going" => o.keep_going = true,
-                "--force" => o.force = true,
-                "--save" => o.save = true,
-                "--out" | "-o" => o.out = Some(value(&mut it, a)?.into()),
-                "--password" => o.password = Some(value(&mut it, a)?),
-                "--template" => o.template = Some(value(&mut it, a)?),
-                "--params" => o.params_json = Some(value(&mut it, a)?),
-                "--input" | "-i" => o.input = Some(value(&mut it, a)?.into()),
-                "--commands" => o.commands = Some(value(&mut it, a)?),
-                "--type" | "-t" => o.node_type = Some(value(&mut it, a)?.to_ascii_lowercase()),
+        // An omitted value must never consume another switch (especially --dry-run).
+        // The inline form also lets callers pass a literal starting with "--".
+        while let Some(arg) = it.next() {
+            let (a, inline) = match arg.split_once('=') {
+                Some((key, v)) if key.starts_with("--") || matches!(key, "-t" | "-i" | "-o") => {
+                    (key, Some(v))
+                }
+                _ => (arg.as_str(), None),
+            };
+            let mut value = |present: bool| {
+                if present {
+                    return Err(CliError::usage(format!("give {a} only once")));
+                }
+                inline
+                    .or_else(|| {
+                        it.next().map(String::as_str).filter(|v| {
+                            !v.starts_with("--") && !matches!(*v, "-h" | "-i" | "-o" | "-t")
+                        })
+                    })
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_owned)
+                    .ok_or_else(|| {
+                        CliError::usage(format!(
+                            "{a} needs a value (use {a}=VALUE for a literal option)"
+                        ))
+                    })
+            };
+            match a {
+                "--json" if inline.is_none() => o.json = true,
+                "--dry-run" if inline.is_none() => o.dry_run = true,
+                "--keep-going" if inline.is_none() => o.keep_going = true,
+                "--force" if inline.is_none() => o.force = true,
+                "--save" if inline.is_none() => o.save = true,
+                "--out" | "-o" => o.out = Some(value(o.out.is_some())?.into()),
+                "--password" => o.password = Some(value(o.password.is_some())?),
+                "--template" => o.template = Some(value(o.template.is_some())?),
+                "--params" => o.params_json = Some(value(o.params_json.is_some())?),
+                "--input" | "-i" => o.input = Some(value(o.input.is_some())?.into()),
+                "--commands" => o.commands = Some(value(o.commands.is_some())?),
+                "--type" | "-t" => {
+                    o.node_type = Some(value(o.node_type.is_some())?.to_ascii_lowercase())
+                }
                 "--after" | "--before" | "--index"
                     if !matches!(o.position, edit::Position::End) =>
                 {
@@ -325,33 +348,77 @@ impl Opts {
                         "use just one of --after, --before or --index",
                     ));
                 }
-                "--after" => o.position = edit::Position::After(value(&mut it, a)?),
-                "--before" => o.position = edit::Position::Before(value(&mut it, a)?),
+                "--after" => o.position = edit::Position::After(value(false)?),
+                "--before" => o.position = edit::Position::Before(value(false)?),
                 "--index" => {
-                    let v = value(&mut it, a)?;
+                    let v = value(false)?;
                     let n = v.parse().ok().filter(|n| *n >= 1).ok_or_else(|| {
                         CliError::usage(format!("--index: `{v}` is not a position (1, 2, …)"))
                     })?;
                     o.position = edit::Position::Index(n);
                 }
                 "--page" | "--slide" => {
-                    let v = value(&mut it, a)?;
+                    let v = value(o.page.is_some())?;
                     o.page = Some(v.parse().ok().filter(|n| *n >= 1).ok_or_else(|| {
                         CliError::usage(format!("{a}: `{v}` is not a page number (1, 2, …)"))
                     })?);
                 }
-                "-h" | "--help" => o.positional.insert(0, "help".into()),
+                "-h" | "--help" if inline.is_none() => o.positional.insert(0, "help".into()),
                 flag if flag.starts_with("--") => {
                     return Err(CliError::usage(format!("unknown option `{flag}`")));
                 }
                 word if o.takes_params() && is_param(word) => {
                     let (k, v) = parse_param(word)?;
-                    o.params.insert(k, v);
+                    if o.params.insert(k.clone(), v).is_some() {
+                        return Err(CliError::usage(format!("give parameter `{k}` only once")));
+                    }
                 }
                 word => o.positional.push(word.to_string()),
             }
         }
+        o.validate()?;
         Ok(o)
+    }
+
+    fn validate(&self) -> Result<(), CliError> {
+        let verb = self
+            .positional
+            .first()
+            .map(String::as_str)
+            .unwrap_or("help");
+        if verb == "help" {
+            return Ok(());
+        }
+        if self.input.is_some() && self.commands.is_some() {
+            return Err(CliError::usage("choose --input or --commands"));
+        }
+        let edits = matches!(verb, "add" | "set" | "remove" | "run" | "batch");
+        let position = !matches!(self.position, edit::Position::End);
+        for (used, valid, flag) in [
+            (self.out.is_some(), edits, "--out"),
+            (self.save, edits, "--save"),
+            (self.force, verb == "create", "--force"),
+            (self.template.is_some(), verb == "create", "--template"),
+            (self.page.is_some(), verb == "export", "--page/--slide"),
+            (self.node_type.is_some(), verb == "add", "--type"),
+            (position, verb == "add", "--after/--before/--index"),
+            (self.keep_going, verb == "batch", "--keep-going"),
+            (self.input.is_some(), verb == "batch", "--input"),
+            (self.commands.is_some(), verb == "batch", "--commands"),
+            (
+                self.params_json.is_some(),
+                matches!(verb, "add" | "set" | "run"),
+                "--params",
+            ),
+            (self.password.is_some(), verb != "create", "--password"),
+        ] {
+            if used && !valid {
+                return Err(CliError::usage(format!(
+                    "{flag} cannot be used with {verb}"
+                )));
+            }
+        }
+        Ok(())
     }
 
     /// `run <file> <id>`, `set <file> <path>` and `add <file> <parent>` have their target:
@@ -393,7 +460,7 @@ fn parse_param(word: &str) -> Result<(String, Value), CliError> {
         .split_once('=')
         .ok_or_else(|| CliError::usage(format!("`{word}` is not key=value")))?;
     if let Some(k) = k.strip_suffix(':') {
-        let v = serde_json::from_str(v).map_err(|e| {
+        let v = input::parse(v).map_err(|e| {
             CliError::new("invalid_params", format!("{k}: `{v}` is not JSON: {e}"))
                 .suggest("quote text as JSON, e.g. text:='\"2024\"'")
         })?;
@@ -410,9 +477,8 @@ fn parse_param(word: &str) -> Result<(String, Value), CliError> {
                 Ok(n) => json!(n),
                 Err(_) => match v.parse::<f64>() {
                     Ok(f) if f.is_finite() && !v.starts_with('.') => json!(f),
-                    _ if v.starts_with('[') || v.starts_with('{') => {
-                        serde_json::from_str(v).unwrap_or_else(|_| Value::String(v.to_string()))
-                    }
+                    _ if v.starts_with('[') || v.starts_with('{') => input::parse(v)
+                        .map_err(|e| CliError::new("invalid_params", format!("{k}: {e}")))?,
                     _ => Value::String(v.to_string()),
                 },
             },
@@ -652,7 +718,7 @@ fn commands_cmd(o: &Opts) -> Result<Reply, CliError> {
 /// Merge `--params JSON` under the `key=value` parameters.
 fn params_of(o: &Opts) -> Result<Value, CliError> {
     let mut base = match &o.params_json {
-        Some(text) => match serde_json::from_str::<Value>(text) {
+        Some(text) => match input::parse(text) {
             Ok(Value::Object(m)) => m,
             Ok(_) => {
                 return Err(CliError::new(
@@ -670,7 +736,11 @@ fn params_of(o: &Opts) -> Result<Value, CliError> {
         None => Map::new(),
     };
     for (k, v) in &o.params {
-        base.insert(k.clone(), v.clone());
+        if base.insert(k.clone(), v.clone()).is_some() {
+            return Err(CliError::usage(format!(
+                "parameter `{k}` is already in --params"
+            )));
+        }
     }
     Ok(Value::Object(base))
 }
@@ -900,14 +970,20 @@ impl Item {
 /// `{"set": path, "props": {...}}`, `{"add": parent, "type": T, "props": {...}, "after"|"before"|"index": …}`
 /// or `{"remove": path}`.
 fn parse_batch(text: &str) -> Result<Vec<Item>, CliError> {
-    let v: Value = serde_json::from_str(text).map_err(|e| {
+    let v: Value = input::parse(text).map_err(|e| {
         CliError::new("invalid_params", format!("the batch is not JSON: {e}"))
             .suggest(r#"give a list like [{"command":"text.insert","params":{"text":"Hi"}}]"#)
     })?;
     let list = match v {
         Value::Array(a) => a,
         Value::Object(mut m) => match m.remove("commands") {
-            Some(Value::Array(a)) => a,
+            Some(Value::Array(a)) if m.is_empty() => a,
+            Some(Value::Array(_)) => {
+                return Err(CliError::new(
+                    "invalid_params",
+                    "the batch wrapper accepts only `commands`",
+                ));
+            }
             _ => {
                 return Err(CliError::new(
                     "invalid_params",
@@ -934,15 +1010,25 @@ fn parse_batch(text: &str) -> Result<Vec<Item>, CliError> {
             let Value::Object(mut item) = item else {
                 return Err(bad("expected an object with one command"));
             };
-            if ["command", "op", "get", "set", "remove", "add"]
-                .iter()
-                .filter(|k| item.contains_key(**k))
-                .count()
-                != 1
-            {
+            let mut operations = ["command", "op", "get", "set", "remove", "add"]
+                .into_iter()
+                .filter(|key| item.contains_key(*key));
+            let Some(op) = operations.next().filter(|_| operations.next().is_none()) else {
                 return Err(bad(
                     "give exactly one of `command`, `get`, `set`, `add` or `remove`",
                 ));
+            };
+            let allowed: &[&str] = match op {
+                "add" => &["type", "props", "after", "before", "index"],
+                "set" => &["props"],
+                "command" | "op" => &["params", "args"],
+                _ => &[],
+            };
+            if let Some(key) = item
+                .keys()
+                .find(|k| k.as_str() != op && !allowed.contains(&k.as_str()))
+            {
+                return Err(bad(&format!("unexpected field `{key}` for `{op}`")));
             }
             let props = |mut item: Map<String, Value>| -> Result<Map<String, Value>, CliError> {
                 match item.remove("props") {
@@ -997,10 +1083,16 @@ fn parse_batch(text: &str) -> Result<Vec<Item>, CliError> {
                     "give `command`, `get`, `set`, `add` or `remove` as text",
                 ));
             };
+            if item.contains_key("params") && item.contains_key("args") {
+                return Err(bad("use either `params` or `args`"));
+            }
             let params = item
                 .remove("params")
                 .or_else(|| item.remove("args"))
                 .unwrap_or_else(|| json!({}));
+            if !params.is_object() {
+                return Err(bad("`params` must be an object"));
+            }
             Ok(Item::Command(id, params))
         })
         .collect()
