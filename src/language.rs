@@ -121,8 +121,8 @@ pub fn tr(text: &str) -> &str {
         "保存时文件再次变化，请核对原路径及以下目录中的副本。" => {
             "The file changed again while saving. Check the original path and the copies kept in this folder."
         }
-        "文件正由其他程序写入，请稍后重试或另存为副本。" => {
-            "Another program is writing to this file. Try again later or save a copy."
+        "其他程序正在使用此文件，请稍后重试或另存为副本。" => {
+            "Another program is using this file. Try again later or save a copy."
         }
         "未能确认保存结果，请重试。" => {
             "Could not confirm the save. Please try again."

@@ -126,6 +126,22 @@ impl CheckedTarget {
 }
 
 impl DiskVersion {
+    /// Windows can reject an open or the first read before we even reach
+    /// try_lock. Keep access-denied and media failures distinct from locks.
+    pub fn is_busy(error: &io::Error) -> bool {
+        #[cfg(windows)]
+        if let Some(code) = error.raw_os_error() {
+            use winsafe::co::ERROR;
+            if [ERROR::SHARING_VIOLATION, ERROR::LOCK_VIOLATION]
+                .into_iter()
+                .any(|busy| u32::from(busy) == code as u32)
+            {
+                return true;
+            }
+        }
+        error.kind() == io::ErrorKind::WouldBlock
+    }
+
     /// The file was opened, but the path or content changed during the read.
     pub fn is_read_conflict(error: &io::Error) -> bool {
         error
@@ -233,6 +249,56 @@ impl DiskVersion {
 mod tests {
     use super::*;
     use std::{fs, io::Write};
+
+    #[test]
+    fn only_lock_errors_report_a_busy_file() {
+        assert!(DiskVersion::is_busy(&io::ErrorKind::WouldBlock.into()));
+        for kind in [io::ErrorKind::PermissionDenied, io::ErrorKind::NotFound] {
+            assert!(!DiskVersion::is_busy(&kind.into()));
+        }
+        for code in [32, 33] {
+            assert_eq!(
+                DiskVersion::is_busy(&io::Error::from_raw_os_error(code)),
+                cfg!(windows)
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_sharing_and_range_locks_are_busy_before_publication() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("占用.txt");
+        fs::write(&path, b"old").unwrap();
+        let expected = DiskVersion::read(&path).unwrap();
+        for deny_sharing in [true, false] {
+            let holder = if deny_sharing {
+                File::options()
+                    .read(true)
+                    .share_mode(0)
+                    .open(&path)
+                    .unwrap()
+            } else {
+                let file = File::open(&path).unwrap();
+                file.try_lock().unwrap();
+                file
+            };
+            // A sharing denial blocks every reader. A byte-range lock on
+            // Wine can allow reads, but must still prevent publication.
+            match DiskVersion::read(&path) {
+                Err(err) => assert!(DiskVersion::is_busy(&err), "{err:?}"),
+                Ok(version) => {
+                    assert!(!deny_sharing);
+                    assert_eq!(version, expected);
+                }
+            }
+            let err = DiskVersion::before_replace(&path).unwrap_err();
+            assert!(DiskVersion::is_busy(&err), "{err:?}");
+            drop(holder);
+            assert_eq!(DiskVersion::read(&path).unwrap(), expected);
+        }
+    }
 
     #[test]
     fn same_size_and_time_substitution_after_open_is_detected() {

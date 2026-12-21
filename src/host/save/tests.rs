@@ -119,6 +119,30 @@ fn all_editors_reject_a_late_overwrite_keep_their_save_point_and_accept_a_retry(
 }
 
 #[test]
+fn a_lock_already_held_when_saving_never_prompts_for_an_overwrite() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().canonicalize().unwrap().join("占用.txt");
+    fs::write(&path, b"old").unwrap();
+    let mut host = Host::default();
+    let id = host.open(&path).unwrap();
+    edit(&mut host, id);
+    let holder = DiskVersion::before_replace(&path).unwrap();
+    match host.checked_save(id, &path, None) {
+        Err(message) => {
+            assert!(message.contains(tr("其他程序正在使用此文件，请稍后重试或另存为副本。")))
+        }
+        Ok(_) => panic!("an active file lock must block an ordinary save"),
+    }
+    assert!(host.dirty(id));
+    drop(holder);
+    assert_eq!(fs::read(&path).unwrap(), b"old");
+    assert_eq!(dir.path().read_dir().unwrap().count(), 1);
+    host.save_as(id, &path).unwrap();
+    assert_eq!(fs::read(&path).unwrap(), b"localold");
+    assert!(!host.dirty(id));
+}
+
+#[test]
 fn a_writer_during_encoding_keeps_the_tab_dirty_until_a_retry() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().canonicalize().unwrap().join("busy.txt");

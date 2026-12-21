@@ -520,10 +520,10 @@ fn resolves_to(open: &Path, target: &Path) -> bool {
 fn canonical_destination(path: &Path) -> Result<PathBuf, String> {
     match path.symlink_metadata() {
         Ok(_) => {
-            let destination = path
-                .canonicalize()
-                .map_err(|e| format!("无法解析 {}：{e}", path.display()))?;
-            let meta = destination.metadata().map_err(|e| e.to_string())?;
+            let destination = path.canonicalize().map_err(|e| save::file_error(path, e))?;
+            let meta = destination
+                .metadata()
+                .map_err(|e| save::file_error(path, e))?;
             if !meta.is_file() || meta.permissions().readonly() {
                 return Err(format!(
                     "无法写入 {}：文件只读或不是普通文件",
@@ -533,7 +533,7 @@ fn canonical_destination(path: &Path) -> Result<PathBuf, String> {
             return Ok(destination);
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => return Err(format!("无法检查 {}：{error}", path.display())),
+        Err(error) => return Err(save::file_error(path, error)),
     }
     let parent = path
         .parent()

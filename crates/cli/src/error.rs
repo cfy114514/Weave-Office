@@ -6,7 +6,7 @@ use serde_json::{Value, json};
 #[derive(Clone, Debug, PartialEq)]
 pub struct CliError {
     /// `usage`, `not_found`, `unsupported_format`, `unknown_command`, `invalid_params`,
-    /// `invalid_path`, `file_changed`, `password_required`, `open_failed`, `io`, `engine`.
+    /// `invalid_path`, `file_busy`, `file_changed`, `password_required`, `open_failed`, `io`, `engine`.
     pub code: &'static str,
     pub message: String,
     pub suggestion: Option<String>,

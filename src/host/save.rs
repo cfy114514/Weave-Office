@@ -37,6 +37,16 @@ fn changed() -> String {
     tr("磁盘上的文件已更改，请另存为副本。").into()
 }
 
+pub(super) fn file_error(path: &Path, error: std::io::Error) -> String {
+    if DiskVersion::is_busy(&error) {
+        tr("其他程序正在使用此文件，请稍后重试或另存为副本。").into()
+    } else if DiskVersion::is_read_conflict(&error) {
+        changed()
+    } else {
+        format!("{}: {error}", path.display())
+    }
+}
+
 /// The picker or conflict dialog authorizes a specific version, never
 /// whatever file happens to be there after the encoder has finished.
 struct Target {
@@ -51,7 +61,7 @@ fn current_version(path: &Path) -> Result<Option<DiskVersion>, String> {
     match DiskVersion::read(path) {
         Ok(version) => Ok(Some(version)),
         Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
-        Err(e) => Err(format!("{}: {e}", path.display())),
+        Err(e) => Err(file_error(path, e)),
     }
 }
 
@@ -72,7 +82,7 @@ impl Target {
 
     fn publish(&self, bytes: &[u8]) -> Result<Publication, String> {
         let path = &self.resolved;
-        let error = |e: std::io::Error| format!("{}: {e}", path.display());
+        let error = |e| file_error(path, e);
         let parent = path.parent().ok_or("缺少文件名")?;
         if parent.canonicalize().map_err(error)? != parent {
             return Ok(Err(DiskChange::Redirected));
@@ -100,9 +110,6 @@ impl Target {
         let checked = match DiskVersion::before_replace(&self.requested) {
             Ok(target) => Some(target),
             Err(e) if e.kind() == ErrorKind::NotFound => None,
-            Err(e) if e.kind() == ErrorKind::WouldBlock => {
-                return Err(tr("文件正由其他程序写入，请稍后重试或另存为副本。").into());
-            }
             Err(e) => return Err(error(e)),
         };
         let current = checked.as_ref().map(|target| target.version());

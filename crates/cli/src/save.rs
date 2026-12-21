@@ -30,6 +30,24 @@ fn exists(path: &Path) -> CliError {
         .suggest("pass --force to replace it")
 }
 
+fn busy(path: &Path) -> CliError {
+    CliError::new(
+        "file_busy",
+        format!("{} is locked by another program", path.display()),
+    )
+    .suggest("wait for the file to be released, then check the latest version before retrying")
+}
+
+fn file_error(path: &Path, error: std::io::Error) -> CliError {
+    if DiskVersion::is_busy(&error) {
+        busy(path)
+    } else if DiskVersion::is_read_conflict(&error) {
+        changed(path)
+    } else {
+        CliError::new("io", format!("{}: {error}", path.display()))
+    }
+}
+
 fn parent(path: &Path) -> &Path {
     path.parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -49,9 +67,7 @@ fn checked_target(
         Ok(_) if !overwrite => Err(exists(path)),
         Ok(_) => {
             // Follow existing links. A dangling link must not be replaced.
-            let resolved = path
-                .canonicalize()
-                .map_err(|e| CliError::new("io", format!("{}: {e}", path.display())))?;
+            let resolved = path.canonicalize().map_err(|e| file_error(path, e))?;
             // Encoding follows the output name. A link named "copy.xlsx"
             // must never replace (for example) an unrelated "notes.txt".
             if !path
@@ -69,7 +85,7 @@ fn checked_target(
                 )
                 .suggest("choose an output name matching its target format"));
             }
-            let meta = resolved.metadata()?;
+            let meta = resolved.metadata().map_err(|e| file_error(path, e))?;
             if !meta.is_file() || meta.permissions().readonly() {
                 return Err(CliError::new(
                     "io",
@@ -116,7 +132,7 @@ fn checked_target(
                 original: None,
             })
         }
-        Err(e) => Err(CliError::new("io", format!("{}: {e}", path.display()))),
+        Err(e) => Err(file_error(path, e)),
     }
 }
 
@@ -169,12 +185,8 @@ impl<'a> Target<'a> {
         if let Some(expected) = &self.original {
             let written = DiskVersion::read(staged)?;
             let checked = DiskVersion::before_replace(path).map_err(|error| {
-                if error.kind() == ErrorKind::WouldBlock {
-                    CliError::new(
-                        "file_busy",
-                        format!("{} is locked by another writer", path.display()),
-                    )
-                    .suggest("wait for the writer to finish, or write a separate copy with --out")
+                if DiskVersion::is_busy(&error) {
+                    busy(path)
                 } else {
                     changed(path)
                 }
@@ -196,7 +208,7 @@ impl<'a> Target<'a> {
                 .replace(checked, &written)
                 .map_err(|error| match error {
                     PublishError::Changed => changed(path),
-                    PublishError::Io(e) => CliError::new("io", format!("{}: {e}", path.display())),
+                    PublishError::Io(e) => file_error(path, e),
                     PublishError::Retained(folder) => CliError::new(
                         "file_changed",
                         format!("{} changed again while saving", path.display()),
@@ -283,13 +295,7 @@ impl<'a> Target<'a> {
 /// A race while opening the input or an existing output is the same
 /// conflict to a script as a race during the final replacement.
 pub(crate) fn snapshot(path: &Path) -> Result<DiskVersion, CliError> {
-    DiskVersion::read(path).map_err(|error| {
-        if DiskVersion::is_read_conflict(&error) {
-            changed(path)
-        } else {
-            CliError::new("io", format!("{}: {error}", path.display()))
-        }
-    })
+    DiskVersion::read(path).map_err(|e| file_error(path, e))
 }
 
 fn changed(path: &Path) -> CliError {
@@ -314,7 +320,10 @@ pub(crate) fn replace(
             .extension()
             .is_some_and(|ext| ext.eq_ignore_ascii_case("txt") || ext.eq_ignore_ascii_case("text"))
     {
-        let bytes = plain::restore(&std::fs::read(&target.path)?, &doc.text()?)?;
+        let bytes = plain::restore(
+            &std::fs::read(&target.path).map_err(|e| file_error(path, e))?,
+            &doc.text()?,
+        )?;
         return target.publish(|staged| Ok(std::fs::write(staged, bytes)?));
     }
     target.save(doc)
@@ -347,6 +356,18 @@ pub fn write_bytes_atomic(path: &Path, bytes: &[u8]) -> Result<(), CliError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_second_publisher_distinguishes_contention_from_permission_failures() {
+        let path = Path::new("占用.txt");
+        let error = file_error(path, ErrorKind::WouldBlock.into());
+        assert_eq!(error.code, "file_busy");
+        assert!(error.message.contains("占用.txt"));
+        assert_eq!(
+            file_error(path, ErrorKind::PermissionDenied.into()).code,
+            "io"
+        );
+    }
 
     #[test]
     fn a_second_publisher_returns_busy_and_discards_its_staging_directory() {

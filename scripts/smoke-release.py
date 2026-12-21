@@ -115,7 +115,7 @@ def check(binary, folder):
             import fcntl
             fcntl.flock(writer, fcntl.LOCK_EX | fcntl.LOCK_NB)
         error = run("set", busy.name, "/body/p[1]", "text=new", expect=1)
-        if os.name == "posix" and error["code"] != "file_busy":
+        if error["code"] != "file_busy":
             raise ValueError(f"Unexpected writer conflict: {error}")
     if busy.read_bytes() != b"old" or list(folder.glob(".weave-*")):
         raise ValueError("Saving over a busy file changed it or leaked staging files")
